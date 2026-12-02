@@ -210,18 +210,19 @@ def _install_ha_stubs() -> None:
     # tested. helpers.entity / entity_platform / components.remote.
     ent = types.ModuleType("homeassistant.helpers.entity")
 
-    # Like HA's (2026.11.2): a dataclass whose fields default to UNDEFINED.
-    # HA deprecates its dict-style access in 2026.12 (gone in 2027.12), so
-    # this stub has none: no `[]`, `.get()`, `in` or `**` unpacking. Tests
-    # read attributes, and a test that would warn on HA fails here.
+    # Like HA's (2026.12): a dataclass whose fields default to the Undefined
+    # sentinel. HA deprecates its dict-style access in 2026.12 (gone in
+    # 2027.12), so this stub has none: no `[]`, `.get()`, `in` or `**`
+    # unpacking. Tests read attributes, and a test that would warn on HA
+    # fails here. HA 2026.12 also deprecates the old names UNDEFINED and
+    # UndefinedType (core #189561, gone in 2027.12); the stub leaves them out.
     typing_mod = types.ModuleType("homeassistant.helpers.typing")
 
-    class _UndefinedType:
+    class _Sentinel:
         def __repr__(self) -> str:
-            return "UNDEFINED"
+            return "Undefined"
 
-    typing_mod.UNDEFINED = _UndefinedType()
-    typing_mod.UndefinedType = _UndefinedType
+    typing_mod.Undefined = _Sentinel()
     sys.modules["homeassistant.helpers.typing"] = typing_mod
 
     _DEVICE_INFO_FIELDS = (
@@ -241,7 +242,7 @@ def _install_ha_stubs() -> None:
             if unknown:
                 raise TypeError(f"DeviceInfo got unexpected fields {sorted(unknown)}")
             for field in _DEVICE_INFO_FIELDS:
-                setattr(self, field, kw.get(field, typing_mod.UNDEFINED))
+                setattr(self, field, kw.get(field, typing_mod.Undefined))
 
         def __eq__(self, other: object) -> bool:
             if not isinstance(other, _DeviceInfo):

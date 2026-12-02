@@ -15,7 +15,7 @@ import asyncio
 import importlib
 
 import pytest
-from homeassistant.helpers.typing import UNDEFINED
+from homeassistant.helpers.typing import Undefined
 
 import lifesmart
 from lifesmart.const import DOMAIN, PLATFORMS
@@ -77,7 +77,7 @@ def test_sub_devices_hang_off_the_hub(env, platform, monkeypatch):
     for entity in added:
         info = _device_info(entity)
         if info.identifiers == {HUB_IDENTIFIER}:
-            assert info.via_device_id is UNDEFINED  # hub-level sensors
+            assert info.via_device_id is Undefined  # hub-level sensors
         else:
             assert info.via_device_id == HUB_REGISTRY_ID
             sub_devices += 1
