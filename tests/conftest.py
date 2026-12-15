@@ -364,7 +364,8 @@ def _install_ha_stubs() -> None:
 
     # HA 2026.12's members, without the deprecated MULTI_PRESS_ONGOING /
     # MULTI_PRESS_END and ATTR_MULTI_PRESS_COUNT (R28: fakes carry only the
-    # current interface, so a test fails where HA would warn).
+    # current interface, so a test fails where HA would warn). No
+    # ATTR_PRESS_COUNT either: HA 2027.1 deprecates it.
     class _ButtonEventType(enum.StrEnum):
         PRESS_START = "press_start"
         PRESS_END = "press_end"
@@ -376,7 +377,6 @@ def _install_ha_stubs() -> None:
     event_mod.EventEntity = _EventEntity
     event_mod.ButtonEventType = _ButtonEventType
     event_mod.EventDeviceClass = _AnyEnum
-    event_mod.ATTR_PRESS_COUNT = "press_count"
     sys.modules[event_mod.__name__] = event_mod
     components.event = event_mod  # type: ignore[attr-defined]
 

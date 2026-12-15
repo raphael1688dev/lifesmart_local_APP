@@ -11,16 +11,19 @@ Buttons the hub reports as read-only channels:
 Values map to HA's standard button event types. Events come only from
 push (NOTIFY): a button state read from `eps` is not a press.
 
-The types are HA's `ButtonEventType` members and `ATTR_PRESS_COUNT`, both
-from HA 2026.12. `MULTI_PRESS_ONGOING`, `MULTI_PRESS_END` and
-`ATTR_MULTI_PRESS_COUNT` are deprecated there (removed in 2027.5.0) and are
-not used.
+The types are HA's `ButtonEventType` members, from HA 2026.12.
+`MULTI_PRESS_ONGOING`, `MULTI_PRESS_END` and `ATTR_MULTI_PRESS_COUNT` are
+deprecated there (removed in 2027.5.0) and are not used.
+
+The press count is written as the plain attribute name `press_count`.
+HA 2027.1 deprecates `ATTR_PRESS_COUNT` (removed in 2028.2.0) in favour of
+`EventEntityStateAttribute.PRESS_COUNT`, which 2026.12 does not have; the
+string has the same value on both.
 """
 import logging
 from typing import Any, Dict, List, Optional, Tuple, override
 
 from homeassistant.components.event import (
-    ATTR_PRESS_COUNT,
     ButtonEventType,
     EventDeviceClass,
     EventEntity,
@@ -40,6 +43,9 @@ _LOGGER = logging.getLogger(__name__)
 # (HA quality scale `parallel-updates`).
 PARALLEL_UPDATES = 0
 
+# HA's attribute name for the number of presses (see the module docstring).
+PRESS_COUNT = "press_count"
+
 # v -> (event type, extra attributes)
 _PRESS_RELEASE: Dict[int, Tuple[str, Optional[Dict[str, Any]]]] = {
     1: (ButtonEventType.PRESS_START, None),   # button went down
@@ -48,7 +54,7 @@ _PRESS_RELEASE: Dict[int, Tuple[str, Optional[Dict[str, Any]]]] = {
 # The new Clicker reports gestures it has already counted (LI §6.3.7).
 _CLICKER_V2: Dict[int, Tuple[str, Optional[Dict[str, Any]]]] = {
     1: (ButtonEventType.SINGLE_PRESS, None),
-    2: (ButtonEventType.MULTI_PRESS, {ATTR_PRESS_COUNT: 2}),
+    2: (ButtonEventType.MULTI_PRESS, {PRESS_COUNT: 2}),
     255: (ButtonEventType.LONG_PRESS_START, None),
 }
 
