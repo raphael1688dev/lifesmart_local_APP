@@ -4,9 +4,11 @@ import logging
 from typing import Any, Dict, List, Optional, override
 from homeassistant.components.switch import SwitchDeviceClass, SwitchEntity
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import CMD_GET, CMD_SET
 from .availability import HubAvailability
+from .commands import HubDidNotAnswer, HubRefused, async_command
 from .coordinator import LifeSmartCoordinator
 from .entity import LifeSmartDeviceEntity
 from .group_scene import SWITCH_GROUP_CLASSES, LifeSmartGroupScene, group_scenes
@@ -23,6 +25,14 @@ PARALLEL_UPDATES = 0
 
 VAL_TYPE_ON = 0x81
 VAL_TYPE_OFF = 0x80
+
+# Seconds to wait for the reply to a command, for the push with the new state,
+# and for the reply when the state is read back instead.
+COMMAND_TIMEOUT = 0.7
+CONFIRM_TIMEOUT = 1.5
+READ_BACK_TIMEOUT = 3
+# How often to wait and read back for a command the hub did not answer.
+CONFIRM_ROUNDS = 2
 
 # 已合併新舊版本的所有支援型號
 SUPPORTED_SWITCH_TYPES = [
@@ -108,9 +118,10 @@ class LifeSmartGroupSwitch(LifeSmartGroupScene, SwitchEntity):
 class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
     """One channel (L1 / L2 / L3) of a switch.
 
-    R32: lifecycle and availability are in entity.py. The coordinator is
-    only the fallback for the device's `stat`; the on / off state comes from
-    push and from the reads below.
+    R32: lifecycle and availability are in entity.py. The on / off state
+    comes from push, from the reads below, and from the coordinator's 15 min
+    `eps` snapshot: without that, a push lost while the hub was not answering
+    left the switch wrong until it was used again.
     """
 
     _attr_device_class = SwitchDeviceClass.SWITCH  # R32: quality scale `entity-device-class`
@@ -139,7 +150,7 @@ class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
         self._send_lock = asyncio.Lock()
         self._send_task: asyncio.Task | None = None
         self._pending_value: int | None = None
-        self._pending_waiters: list[asyncio.Future] = []
+        self._pending_waiters: List[asyncio.Future[None]] = []
 
         device_type = device.get('devtype')
         hub_id = device.get('agt', '')
@@ -160,23 +171,33 @@ class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
         if self._send_task:
             self._send_task.cancel()
             self._send_task = None
+        # The cancelled task tells those waiting for the command it was
+        # sending; nothing else would tell those still queued behind it.
+        waiters, self._pending_waiters = self._pending_waiters, []
+        self._pending_value = None
+        self._finish(waiters, self._interrupted())
 
-    async def _async_update_state(self, *_: Any, retries: Optional[int] = None) -> None:
-        """Fetch state from device.
+    async def _async_update_state(
+        self, *, retries: Optional[int] = None, timeout: Optional[float] = None
+    ) -> Optional[bool]:
+        """Fetch state from device. Returns it, or None if it could not be read.
 
-        `retries` goes to api.send_command (None = its default for a GET).
-        The command path passes 0: it holds the send lock, and a silent hub
-        should not keep the next command waiting for two timeouts (R28).
+        `retries` and `timeout` go to api.send_command (None = its defaults).
+        The command path passes its own: it holds the send lock, and a silent
+        hub should not keep the next command waiting for two timeouts (R28).
         """
         try:
             args = {
                 "me": self._device["me"],
                 "idx": self._idx
             }
-            response = await self._api.send_command("ep", args, CMD_GET, retries=retries)
+            response = await self._api.send_command(
+                "ep", args, CMD_GET, timeout, retries=retries
+            )
+            read: Optional[bool] = None
             if response.get("code") == 0 and "msg" in response:
                 new_state = response["msg"]["data"][self._idx]["v"]
-                self._state = bool(new_state)
+                read = self._state = bool(new_state)
                 _LOGGER.debug(
                     "Switch %s state updated: %s (value=%s)", 
                     self.entity_id, 
@@ -184,11 +205,27 @@ class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
                     new_state
                 )
             self.async_write_ha_state()
+            return read
         except (asyncio.TimeoutError, OSError, KeyError, ValueError, TypeError) as ex:
             # R32: one failed read no longer counts towards "unavailable".
             # That is decided for the whole hub (availability.py) and by the
             # device's `stat`, not per entity.
             _LOGGER.debug("Switch %s state read failed: %s", self.entity_id, type(ex).__name__)
+            return None
+
+    @override
+    def _update_from_device(self, device: Dict[str, Any]) -> bool:
+        """The channel's state from the `eps` snapshot."""
+        if self._send_task is not None and not self._send_task.done():
+            # A command is under way. The snapshot may be from before it, and
+            # the command reads the state itself if no push confirms it.
+            return False
+        channel = device.get("data", {}).get(self._idx)
+        val = channel.get("v") if isinstance(channel, dict) else None
+        if not isinstance(val, (int, float)):
+            return False
+        self._state = bool(int(val))
+        return True
 
     @callback
     @override
@@ -232,14 +269,42 @@ class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
                 waiters = self._pending_waiters
                 self._pending_value = None
                 self._pending_waiters = []
+                # What those waiting are told if this task is cancelled.
+                error: Optional[HomeAssistantError] = self._interrupted()
                 try:
                     await self._send_command(value)
+                    error = None
+                except HomeAssistantError as err:
+                    error = err
                 finally:
-                    for w in waiters:
-                        if not w.done():
-                            w.set_result(None)
+                    self._finish(waiters, error)
+
+    def _interrupted(self) -> HomeAssistantError:
+        return HomeAssistantError(
+            f"{self.entity_id} was removed or reloaded before the hub confirmed the command"
+        )
+
+    @staticmethod
+    def _finish(waiters: List[asyncio.Future[None]], error: Optional[HomeAssistantError]) -> None:
+        """Tell everyone who asked for a command how it went."""
+        for waiter in waiters:
+            if waiter.done():
+                continue
+            if error is None:
+                waiter.set_result(None)
+            else:
+                waiter.set_exception(error)
 
     async def _send_command(self, value: int) -> None:
+        """Set the channel; raise if the hub refused or did not do it.
+
+        Without a reply that is not known yet, because the reply may be what
+        got lost: the state decides, pushed or read back. With code 0 nothing
+        is raised any more. A device can take longer than the wait here (the
+        last of twenty switched off at once), and its push follows.
+        """
+        wanted = bool(value)
+        command = f"the command to turn {'on' if wanted else 'off'} {self.entity_id}"
         args = {
             "tag": "m",
             "me": self._device["me"],
@@ -247,23 +312,43 @@ class LifeSmartSwitch(LifeSmartDeviceEntity, SwitchEntity):
             "type": VAL_TYPE_ON if value == 1 else VAL_TYPE_OFF,
             "val": value
         }
+        self._expected_state = wanted
+        confirm = self._confirm_event = asyncio.Event()
         try:
-            self._expected_state = bool(value)
-            confirm = self._confirm_event = asyncio.Event()
-            try:
-                response = await self._api.send_command("ep", args, CMD_SET, 0.7)
-            except asyncio.TimeoutError:
-                response = {"code": 0}
-
-            if response.get("code") == 0:
-                try:
-                    await asyncio.wait_for(confirm.wait(), timeout=1.5)
-                except asyncio.TimeoutError:
-                    await self._async_update_state(retries=0)
-            else:
-                await self._async_update_state(retries=0)
-        except (asyncio.TimeoutError, OSError, KeyError, ValueError, TypeError) as ex:
-            _LOGGER.error("Error sending command: %s", type(ex).__name__)
+            await async_command(
+                self._api.send_command("ep", args, CMD_SET, COMMAND_TIMEOUT), command
+            )
+            if not await self._async_pushed(confirm):
+                await self._async_read_back()
+        except HubRefused:
+            await self._async_read_back()
+            raise
+        except HubDidNotAnswer:
+            if not await self._async_took_effect(wanted, confirm):
+                raise
         finally:
             self._expected_state = None
             self._confirm_event = None
+
+    async def _async_pushed(self, confirm: asyncio.Event) -> bool:
+        """Wait for the hub to push the state that was asked for."""
+        try:
+            await asyncio.wait_for(confirm.wait(), timeout=CONFIRM_TIMEOUT)
+        except TimeoutError:
+            return False
+        return True
+
+    async def _async_read_back(self) -> Optional[bool]:
+        return await self._async_update_state(retries=0, timeout=READ_BACK_TIMEOUT)
+
+    async def _async_took_effect(self, wanted: bool, confirm: asyncio.Event) -> bool:
+        """Whether a command that got no reply reached the device anyway."""
+        for _ in range(CONFIRM_ROUNDS):
+            if await self._async_pushed(confirm):
+                return True
+            state = await self._async_read_back()
+            if state is None:  # no answer to this either
+                return False
+            if state == wanted:
+                return True
+        return False

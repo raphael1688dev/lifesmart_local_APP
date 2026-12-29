@@ -15,18 +15,13 @@ What is left out on purpose:
 They hang off the hub device: a group scene belongs to the hub, not to a
 sub-device.
 """
-import asyncio
-import logging
 from typing import Any, Dict, List, Optional
-
-from homeassistant.exceptions import HomeAssistantError
 
 from .api import SCENE_TYPE_OFF, SCENE_TYPE_ON
 from .availability import HubAvailability
+from .commands import async_command
 from .entity import LifeSmartHubEntity
 from .scene import _slugify
-
-_LOGGER = logging.getLogger(__name__)
 
 SWITCH_GROUP_CLASSES = {"groupsw"}
 LIGHT_GROUP_CLASSES = {"grouphw", "grouprgbw"}
@@ -72,11 +67,9 @@ class LifeSmartGroupScene(LifeSmartHubEntity):
         await self._async_send(SCENE_TYPE_OFF, False)
 
     async def _async_send(self, scene_type: int, is_on: bool) -> None:
-        try:
-            reply = await self._api.trigger_scene(self._scene_id, scene_type)
-        except (asyncio.TimeoutError, OSError) as err:
-            raise HomeAssistantError(f"No reply from the hub for scene {self._scene_id}") from err
-        if not isinstance(reply, dict) or reply.get("code") != 0:
-            raise HomeAssistantError(f"The hub rejected scene {self._scene_id}: {reply}")
+        await async_command(
+            self._api.trigger_scene(self._scene_id, scene_type),
+            f"the command to turn {'on' if is_on else 'off'} {self.entity_id}",
+        )
         self._attr_is_on = is_on
         self.async_write_ha_state()

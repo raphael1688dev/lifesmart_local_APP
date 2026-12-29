@@ -220,8 +220,12 @@ class LifeSmartConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             )
             if error is None:
                 # R43: the same hub under another address is the same entry;
-                # it takes the new address and reloads.
-                await self.async_set_unique_id(hub_id or user_input[CONF_HOST])
+                # it takes the new address and reloads. A "Discovered" card
+                # for the hub is a flow in progress with the same id; it must
+                # not stop this one, and goes away when the entry is created.
+                await self.async_set_unique_id(
+                    hub_id or user_input[CONF_HOST], raise_on_progress=False
+                )
                 self._abort_if_unique_id_configured(
                     updates={CONF_HOST: user_input[CONF_HOST]}
                 )

@@ -3,10 +3,18 @@
 The integration runs unchanged against tests_ha/hub.py, a hub simulated at the
 datagram level.
 """
+from datetime import timedelta
+import logging
+import socket
+from unittest.mock import patch
+
 import pytest
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.helpers import device_registry as dr, entity_registry as er, issue_registry as ir
+from homeassistant.util import dt as dt_util
+from pytest_homeassistant.common import async_fire_time_changed
 
+from custom_components import lifesmart
 from custom_components.lifesmart import diagnostics
 from custom_components.lifesmart.const import DOMAIN
 from custom_components.lifesmart.models import LifeSmartData
@@ -25,6 +33,11 @@ async def _setup(hass, entry):
     entry.add_to_hass(hass)
     await hass.config_entries.async_setup(entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def _later(hass, minutes):
+    async_fire_time_changed(hass, dt_util.utcnow() + timedelta(minutes=minutes))
+    await hass.async_block_till_done(wait_background_tasks=True)
 
 
 # --- a normal start -----------------------------------------------------------------
@@ -196,7 +209,7 @@ async def test_a_rejected_token_asks_for_reauthentication(hass, sim):
     assert entry.state is ConfigEntryState.SETUP_ERROR
     flows = hass.config_entries.flow.async_progress_by_handler(DOMAIN)
     assert [f["context"]["source"] for f in flows] == [SOURCE_REAUTH]
-    assert sim.apis[0]._transport is None
+    assert sim.open_ports() == []
 
 
 @pytest.mark.parametrize(
@@ -215,7 +228,89 @@ async def test_other_failures_are_retried(hass, sim, silent, reply):
     await _setup(hass, entry)
     assert entry.state is ConfigEntryState.SETUP_RETRY
     assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
-    assert sim.apis[0]._transport is None
+    assert sim.open_ports() == []
+
+
+async def test_a_hub_that_does_not_answer_says_so_and_is_tried_again(hass, sim, caplog):
+    """Home Assistant shows the reason next to "Retrying setup" and logs it
+    itself, once. The integration used to log an error for every try, with no
+    reason in it."""
+    sim.silent = True
+    entry = make_entry()
+    await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.reason == f"The hub at {sim_hub.HOST} did not answer"
+    for minutes in (10, 20, 30):
+        await _later(hass, minutes)
+    assert len(sim.apis) >= 3
+    assert not [
+        r for r in caplog.records
+        if r.name.startswith("custom_components.lifesmart") and r.levelno >= logging.WARNING
+    ]
+    sim.silent = False
+    await _later(hass, 60)
+    assert entry.state is ConfigEntryState.LOADED
+
+
+async def test_a_network_that_cannot_send_says_so(hass, sim):
+    sim.send_errors["eps"] = OSError("Network is unreachable")
+    entry = make_entry()
+    await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.reason == f"Could not reach the hub at {sim_hub.HOST}: Network is unreachable"
+    assert sim.open_ports() == []
+
+
+async def test_a_port_in_use_says_so(hass, sim, loaded):
+    other = make_entry(host="192.168.1.51")               # the same local port
+    await _setup(hass, other)
+    assert other.state is ConfigEntryState.SETUP_RETRY
+    assert other.reason.startswith(f"Could not open UDP port {sim_hub.BOUND_PORT}: ")
+    assert "Address already in use" in other.reason
+    assert sim.open_ports() == [sim_hub.BOUND_PORT]        # the first hub's, untouched
+
+
+async def test_a_failure_late_in_setup_does_not_keep_the_port(hass, sim):
+    """Whatever goes wrong. The socket used to stay open, and every later
+    start failed with "Address already in use" until Home Assistant itself
+    was restarted."""
+    entry = make_entry()
+    with patch(
+        "custom_components.lifesmart._migrate_entity_ids", side_effect=RuntimeError("unexpected"),
+    ):
+        await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_ERROR
+    assert sim.open_ports() == []
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert entry.state is ConfigEntryState.LOADED
+    assert sim.open_ports() == [sim_hub.BOUND_PORT]
+
+
+# --- a hub set up with its host name ----------------------------------------------------
+
+async def test_a_host_name_is_looked_up_first(hass, sim, dns):
+    """Only addresses go to the socket: it would look a name up itself, and
+    all of Home Assistant would stand still meanwhile."""
+    entry = make_entry(host="lifesmart-hub.lan")
+    await _setup(hass, entry)
+    await _later(hass, 2)                                  # a heartbeat
+    assert entry.state is ConfigEntryState.LOADED
+    assert dns.lookups == ["lifesmart-hub.lan"]            # once
+    assert sim.addressed() == {(sim_hub.HOST, 12348)}
+    lifesmart._get_local_ip_for_target.assert_called_with(sim_hub.HOST)
+
+
+async def test_a_host_name_nobody_knows(hass, sim, dns):
+    dns["lifesmart-hub.lan"] = socket.gaierror(8, "nodename nor servname provided")
+    entry = make_entry(host="lifesmart-hub.lan")
+    await _setup(hass, entry)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.reason == (
+        "Could not reach the hub at lifesmart-hub.lan: [Errno 8] nodename nor servname provided"
+    )
+    dns["lifesmart-hub.lan"] = sim_hub.HOST
+    await _later(hass, 10)
+    assert entry.state is ConfigEntryState.LOADED
 
 
 async def test_a_hub_clock_far_off_is_corrected(hass, sim):
@@ -282,14 +377,14 @@ async def test_migration_waits_for_an_unreachable_hub(hass, sim):
     await hass.async_block_till_done()
     assert entry.version == 1
     assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert entry.reason == f"The hub at {sim_hub.HOST} did not answer"
+    assert sim.open_ports() == []
 
 
 async def test_entity_ids_with_characters_home_assistant_rejects_are_renamed(hass, sim):
     """R14: an `agt` with '-' gave entity ids HA 2027.2 will reject. HA
     2026.11 no longer registers such an id, so the old one is written with
     its check switched off, as an older version would have left it."""
-    from unittest.mock import patch
-
     for device in sim.devices:
         device["agt"] = "A3EA-AAB"
     entry = make_entry()
@@ -323,6 +418,27 @@ async def test_entry_diagnostics(hass, sim, loaded):
     assert result["hub_info"]["mgatype"] == "LSJZX1K"
 
 
+async def test_diagnostics_are_as_new_as_the_last_poll(hass, sim, loaded):
+    """They used to hold the device list from when the integration started."""
+    sim.device("2713")["data"]["T"]["v"] = 199
+    sim.devices = [d for d in sim.devices if d["me"] != "2716"]
+    await _later(hass, 16)
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, loaded)
+    assert result["device_count"] == 7
+    assert "SL_SC_BB_V2" not in result["devtype_counts"]
+    (nature,) = [d for d in result["devices"] if d["me"] == "2713"]
+    assert nature["data"]["T"]["v"] == 199
+
+
+async def test_diagnostics_before_the_first_device_and_of_an_entry_not_loaded(hass, sim, loaded):
+    loaded.runtime_data.coordinator.data = {}
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, loaded)
+    assert result["device_count"] == 8                     # the list from setup
+    await hass.config_entries.async_unload(loaded.entry_id)
+    result = await diagnostics.async_get_config_entry_diagnostics(hass, loaded)
+    assert (result["device_count"], result["devices"]) == (0, [])
+
+
 async def test_device_diagnostics(hass, sim, loaded):
     registry = dr.async_get(hass)
     hub = registry.async_get_device_by_identifier(HUB_ID, loaded.entry_id)
@@ -332,7 +448,7 @@ async def test_device_diagnostics(hass, sim, loaded):
     result = await diagnostics.async_get_device_diagnostics(hass, loaded, stairs)
     assert result["payload"]["name"] == "Stairs"
     sim.devices.pop(0)
-    loaded.runtime_data.devices = [d for d in loaded.runtime_data.devices if d["me"] != "2711"]
+    await _later(hass, 16)
     result = await diagnostics.async_get_device_diagnostics(hass, loaded, stairs)
     assert result["device_identifier"] == "2711"
     other = registry.async_get_or_create(

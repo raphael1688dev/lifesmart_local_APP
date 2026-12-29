@@ -27,6 +27,7 @@ from typing import Any, override
 
 from homeassistant.components import network
 from homeassistant.config_entries import SOURCE_INTEGRATION_DISCOVERY
+from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import discovery_flow
 from homeassistant.helpers.event import async_track_time_interval
@@ -82,17 +83,30 @@ def parse_reply(data: bytes, host: str) -> DiscoveredHub | None:
 
 class _SearchProtocol(asyncio.DatagramProtocol):
     def __init__(self) -> None:
-        self.hubs: dict[str, DiscoveredHub] = {}
+        # Hub id -> address -> answer, in the order they came.
+        self.hubs: dict[str, dict[str, DiscoveredHub]] = {}
 
     @override
     def datagram_received(self, data: bytes, addr: tuple[str | Any, int]) -> None:
         hub = parse_reply(data, str(addr[0]))
         if hub is not None:
-            self.hubs.setdefault(hub.hub_id, hub)
+            self.hubs.setdefault(hub.hub_id, {}).setdefault(hub.host, hub)
 
     @override
     def error_received(self, exc: Exception) -> None:
         _LOGGER.debug("Hub search: %s", exc)
+
+
+def _pick(hass: HomeAssistant, hub_id: str, answers: dict[str, DiscoveredHub]) -> DiscoveredHub:
+    """One answer per hub, which may have two addresses (cable and Wi-Fi).
+
+    The address the hub is set up with, if it answered there; else the first
+    one. Taking whichever came first moved the entry back and forth between
+    the two, with a reload each time.
+    """
+    entry = hass.config_entries.async_entry_for_domain_unique_id(DOMAIN, hub_id)
+    current = answers.get(entry.data.get(CONF_HOST, "")) if entry is not None else None
+    return current or next(iter(answers.values()))
 
 
 async def async_discover_hubs(
@@ -118,7 +132,7 @@ async def async_discover_hubs(
         await asyncio.sleep(timeout)
     finally:
         transport.close()
-    return list(protocol.hubs.values())
+    return [_pick(hass, hub_id, answers) for hub_id, answers in protocol.hubs.items()]
 
 
 @callback

@@ -18,6 +18,7 @@ import pytest
 import lifesmart
 import lifesmart.config_flow as config_flow
 from lifesmart.api import DEFAULT_GET_RETRIES, LifeSmartAPI
+from lifesmart.commands import HubRefused
 from lifesmart.const import CMD_GET, CMD_GET_REPLY, CMD_NOTIFY, CMD_SET, DOMAIN
 from lifesmart.switch import LifeSmartSwitch
 
@@ -158,7 +159,8 @@ def test_switch_read_back_in_the_command_path_is_not_resent():
     switch = LifeSmartSwitch(Api(), DEVICES[0], "L1", "L1")
     switch.entity_id = "switch.x"
     switch.async_write_ha_state = lambda: None
-    asyncio.run(switch._send_command(1))
+    with pytest.raises(HubRefused):
+        asyncio.run(switch._send_command(1))
     assert calls == [(CMD_SET, None), (CMD_GET, 0)]
     calls.clear()
     asyncio.run(switch._async_update_state())            # at add time: default resend

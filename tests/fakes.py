@@ -34,10 +34,12 @@ class FakeAPI:
     discovery_extra: Dict[str, Any] = {}
 
     def __init__(self, **kwargs: Any) -> None:
+        self.host = kwargs.get("host", HOST)
         self.local_port = 12348
         self.version_reply: Any = GOOD_VERSION
         self.timezone_reply: Any = GOOD_TIMEZONE
         self.notify_error: Optional[BaseException] = None
+        self.notify_reply: Any = {"code": 0}
         self.stopped = False
         self.report_listeners: List[Callable[[Dict[str, Any]], None]] = []
         # (me, idx) -> listeners, several per key like the real API (R32:
@@ -52,6 +54,9 @@ class FakeAPI:
     async def async_stop(self) -> None:
         self.stopped = True
 
+    async def async_hub_address(self, timeout=None):
+        return self.host
+
     async def discover_devices(self):
         return {"code": 0, "msg": self.devices, **self.discovery_extra}
 
@@ -64,7 +69,7 @@ class FakeAPI:
     async def configure_event_service(self, ip, port):
         if self.notify_error is not None:
             raise self.notify_error
-        return {"code": 0}
+        return self.notify_reply
 
     async def get_remote_list(self):
         return []
@@ -260,9 +265,6 @@ class FakeHass:
         self.config_entries = FakeConfigEntries(log)
         self.services = FakeServices()
 
-    async def async_add_executor_job(self, func, *args):
-        return func(*args)
-
 
 class FakeTimers:
     """async_call_later stand-in: records callbacks, fires them on demand."""
@@ -303,6 +305,21 @@ class FakeEntry(SimpleNamespace):
 
     def async_create_background_task(self, hass, coro, name):
         self.background.append(coro)
+
+    def async_on_unload(self, func):
+        self.__dict__.setdefault("on_unload", []).append(func)
+
+    async def process_on_unload(self) -> None:
+        """What HA does after a successful unload and after a setup that
+        raised: the callbacks, last one first (a coroutine they return is
+        awaited), then the background tasks are cancelled."""
+        callbacks = self.__dict__.get("on_unload", [])
+        while callbacks:
+            result = callbacks.pop()()
+            if result is not None:
+                await result
+        while self.background:
+            self.background.pop().close()
 
     def async_start_reauth(self, hass, context=None, data=None):
         """As HA: asks for a reauth flow. HA keeps one per entry; the fake
@@ -367,17 +384,31 @@ def setup(env, run_background: bool = True) -> None:
     """
     async def run() -> None:
         assert await lifesmart.async_setup(env.hass, {}) is True
-        assert await lifesmart.async_setup_entry(env.hass, env.entry) is None
+        try:
+            assert await lifesmart.async_setup_entry(env.hass, env.entry) is None
+        except BaseException:
+            await env.entry.process_on_unload()
+            raise
         env.entry.state = LOADED
-        if run_background:
-            while env.entry.background:
-                await env.entry.background.pop(0)
+    asyncio.run(run())
+    if run_background:
+        finish_background(env)
+
+
+def finish_background(env) -> None:
+    """Run what setup or a platform left running in the background."""
+    async def run() -> None:
+        while env.entry.background:
+            await env.entry.background.pop(0)
     asyncio.run(run())
 
 
 def unload(env) -> None:
     """async_unload_entry, then what HA does after it returns."""
-    asyncio.run(lifesmart.async_unload_entry(env.hass, env.entry))
+    async def run() -> None:
+        await lifesmart.async_unload_entry(env.hass, env.entry)
+        await env.entry.process_on_unload()
+    asyncio.run(run())
     del env.entry.runtime_data
     env.entry.state = NOT_LOADED
 

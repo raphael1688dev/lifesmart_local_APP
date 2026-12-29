@@ -18,6 +18,7 @@ send_keys:
       example: '["power","vol_up"]'
       selector:
         text:
+          multiple: true
 
 set_hub_timezone:
   name: Set hub time zone

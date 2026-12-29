@@ -7,6 +7,7 @@ from datetime import timedelta
 
 import pytest
 from homeassistant.config_entries import ConfigEntryState
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import async_fire_time_changed
@@ -219,6 +220,7 @@ async def test_garbage_datagrams_are_dropped(hass, sim, loaded):
         b"XX" + sim_hub.datagram(9, {"chg": []})[2:],     # wrong marker
         sim_hub.datagram(9, {})[:10] + b"{not json",
         b"JL\x00\x00\x00\x09\x00\x00\x00\x02\xff\xfe",      # not UTF-8
+        *(sim_hub.datagram(9, body) for body in ([1, 2], 5, "x", None)),   # not a message
     ):
         api._protocol.datagram_received(packet, (sim_hub.HOST, 12348))
     sim.push(body={"chg": [{"me": "2711", "L1": {"v": 0}}]})
@@ -372,7 +374,8 @@ async def test_reads_at_start_the_socket_cannot_send(hass, sim):
 
 async def test_a_switch_command_the_socket_cannot_send(hass, sim, loaded):
     sim.send_errors["ep"] = OSError("network down")
-    await hass.services.async_call("switch", "turn_off", {"entity_id": STAIRS_L1}, blocking=True)
+    with pytest.raises(HomeAssistantError, match="Could not send the command to turn off"):
+        await hass.services.async_call("switch", "turn_off", {"entity_id": STAIRS_L1}, blocking=True)
     assert _state(hass, STAIRS_L1) == "on"
 
 

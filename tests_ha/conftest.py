@@ -156,10 +156,37 @@ def sim():
             return_value=sim_hub.LOCAL_IP,
         ),
         # The simulated hub answers at once; this only shortens the wait for
-        # an answer that never comes (10 s per attempt in the integration).
+        # an answer or an event that never comes (10 s per attempt in the
+        # integration, 0.7 / 1.5 / 3 s for a switch).
         patch("custom_components.lifesmart.API_TIMEOUT", sim_hub.TIMEOUT),
+        patch("custom_components.lifesmart.switch.COMMAND_TIMEOUT", sim_hub.TIMEOUT),
+        patch("custom_components.lifesmart.switch.CONFIRM_TIMEOUT", sim_hub.CONFIRM_TIMEOUT),
+        patch("custom_components.lifesmart.switch.READ_BACK_TIMEOUT", sim_hub.TIMEOUT),
     ):
         yield the_hub
+
+
+@pytest.fixture
+def dns(hass):
+    """The name server, for hubs set up with a host name: name -> address,
+    or the exception its lookup ends in. `dns.lookups` lists the questions."""
+    import socket
+
+    class Names(dict):
+        lookups: list[str] = []
+
+    names = Names({"lifesmart-hub.lan": sim_hub.HOST})
+    names.lookups = []
+
+    async def getaddrinfo(host, port, **_kwargs):
+        names.lookups.append(host)
+        answer = names[host]
+        if isinstance(answer, BaseException):
+            raise answer
+        return [(socket.AF_INET, socket.SOCK_DGRAM, 17, "", (answer, port))]
+
+    with patch.object(hass.loop, "getaddrinfo", getaddrinfo):
+        yield names
 
 
 def make_entry(**data) -> MockConfigEntry:
@@ -174,9 +201,10 @@ def make_entry(**data) -> MockConfigEntry:
 
 @pytest.fixture
 async def loaded(hass, sim):
-    """The integration set up for real, on the simulated hub."""
+    """The integration set up for real, on the simulated hub. The IR remotes
+    are read in the background, hence the wait for it."""
     entry = make_entry()
     entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(entry.entry_id)
-    await hass.async_block_till_done()
+    await hass.async_block_till_done(wait_background_tasks=True)
     return entry

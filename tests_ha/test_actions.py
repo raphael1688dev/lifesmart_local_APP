@@ -3,10 +3,15 @@
 Each one is checked for what reaches the hub, what the user sees when the
 hub refuses or does not answer, and that a wrong target is refused before
 anything is sent (quality scale action-exceptions)."""
+from pathlib import Path
+
 import pytest
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers.selector import selector
+from homeassistant.util.yaml import load_yaml_dict
 
+from custom_components import lifesmart
 from custom_components.lifesmart.const import DOMAIN
 
 from . import hub as sim_hub
@@ -38,6 +43,24 @@ async def test_set_hub_timezone_refused(hass, sim, loaded):
     sim.overrides["config:timezone"] = [{"code": 7}]
     with pytest.raises(HomeAssistantError, match="cfg:timezone"):
         await _act(hass, "set_hub_timezone", config_entry_id=loaded.entry_id, timezone=1)
+
+
+@pytest.mark.parametrize(("service", "data", "cfg"), [
+    ("set_hub_timezone", {"timezone": 1}, "timezone"),
+    ("rename_device", {"name": "x"}, "devname"),
+    ("upgrade_hub_firmware", {}, "upgrade"),
+])
+async def test_an_action_the_hub_does_not_answer_or_that_cannot_be_sent(
+    hass, sim, loaded, service, data, cfg
+):
+    """The message says so. It used to be empty: TimeoutError has no text."""
+    sim.overrides[f"config:{cfg}"] = [TimeoutError(), TimeoutError()]
+    with pytest.raises(HomeAssistantError, match=f"The hub did not answer cfg:{cfg}"):
+        await _act(hass, service, config_entry_id=loaded.entry_id, **data)
+    sim.overrides.clear()
+    sim.send_errors[f"config:{cfg}"] = OSError("network down")
+    with pytest.raises(HomeAssistantError, match=f"Could not send cfg:{cfg} to the hub: network down"):
+        await _act(hass, service, config_entry_id=loaded.entry_id, **data)
 
 
 # --- rename_device ----------------------------------------------------------------------
@@ -121,6 +144,19 @@ async def test_send_keys(hass, sim, loaded):
     await _act(hass, "send_keys", remote_id="AI_IR_2715_1", keys=["power", "vol_up"])
     await _act(hass, "send_keys", remote_id="AI_IR_2715_1", keys="power", config_entry_id=loaded.entry_id)
     assert [a["key"] for a in sim.sent("spotremote", cmd="sendkey")] == ["power", "vol_up", "power"]
+
+
+def test_the_fields_of_the_action_forms():
+    """services.yaml through Home Assistant's own selectors. The keys are a
+    list there, one per row; the form used to take a single one."""
+    actions = load_yaml_dict(str(Path(lifesmart.__file__).with_name("services.yaml")))
+    fields = {
+        f"{action}.{name}": selector(field["selector"])
+        for action, description in actions.items()
+        for name, field in description["fields"].items()
+    }
+    assert len(fields) >= 10
+    assert fields["send_keys.keys"].config["multiple"] is True
 
 
 async def test_send_keys_to_a_remote_no_hub_lists_tries_them_all(hass, sim, loaded):

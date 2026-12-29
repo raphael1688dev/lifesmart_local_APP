@@ -17,8 +17,8 @@ from lifesmart.remote import _slugify
 def test_slugify_strips_hyphen_in_agt() -> None:
     """The exact shape the constructor now builds: <name>_<agt>_<me>."""
     assert (
-        _slugify("living_room_AzQAAPWwAAEAAA8-Gqz_2711")
-        == "living_room_azqaapwwaaeaaa8_gqz_2711"
+        _slugify("living_room_TbHUBBMxMADEUP7-Pqr_2711")
+        == "living_room_tbhubbmxmadeup7_pqr_2711"
     )
 
 

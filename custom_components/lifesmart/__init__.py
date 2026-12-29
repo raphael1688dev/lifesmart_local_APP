@@ -29,6 +29,7 @@ from .api import (
     rejection,
 )
 from .availability import HubAvailability
+from .commands import HubDidNotAnswer, async_command
 from .coordinator import LifeSmartCoordinator, LifeSmartHubCoordinator
 from .discovery import async_start_discovery
 from .device_info import hub_device_info_kwargs, hub_key_slug
@@ -83,7 +84,14 @@ def _hub_unreachable_issue_id(entry_id: str) -> str:
 _LOGGER = logging.getLogger(__name__)
 
 def _get_local_ip_for_target(target_ip: str) -> str:
+    """This machine's address as the hub at `target_ip` sees it.
+
+    Sends nothing and does not wait: connecting a UDP socket only picks the
+    route. Home Assistant finds its own address the same way
+    (components/network/util.py). `target_ip` must not be a host name.
+    """
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setblocking(False)
     try:
         sock.connect((target_ip, 1))
         address: str = sock.getsockname()[0]
@@ -252,15 +260,8 @@ async def async_setup(hass: HomeAssistant, config: Dict[str, Any]) -> bool:
     return True
 
 
-async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) -> None:
-    """Set up LifeSmart Local from a config entry.
-
-    R23 (2026-11-05, minimum HA 2026.11): the config entry functions return
-    None and fail by raising (dev blog 2026-10-23). Repair issues carry
-    `config_entry_id`, so HA deletes them when the entry is removed and hides
-    them while it is disabled (dev blog 2026-10-28).
-    """
-    api = LifeSmartAPI(
+def _api_for(entry: LifeSmartConfigEntry) -> LifeSmartAPI:
+    return LifeSmartAPI(
         host=entry.data["host"],
         model=entry.data.get("model", "OD_ALI_TECH"),
         token=entry.data["token"],
@@ -268,31 +269,64 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
         local_port=entry.data.get("local_port", 0),
     )
 
+
+async def _async_first_answer(api: LifeSmartAPI) -> Dict[str, Any]:
+    """Open the socket and ask the hub for its devices, or say why not.
+
+    Home Assistant shows the message next to "Retrying setup", logs it, and
+    tries again on its own; nothing is logged here.
+    """
     try:
         await api.async_start()
+    except OSError as err:
+        raise ConfigEntryNotReady(f"Could not open UDP port {api.local_port}: {err}") from err
+    try:
         # On code 101 send_command takes the hub's clock and asks again, so
         # what comes back here is final (R34).
-        discovery = await api.discover_devices()
-        _LOGGER.debug("Raw discovery response: %s", discovery)
-    except (asyncio.TimeoutError, OSError, KeyError, ValueError, TypeError) as err:
-        _LOGGER.error("Failed to connect or discover devices: %s", err)
-        await api.async_stop()
-        raise ConfigEntryNotReady from err
+        return await api.discover_devices()
+    except TimeoutError as err:  # before OSError, which it is a subclass of
+        raise ConfigEntryNotReady(f"The hub at {api.host} did not answer") from err
+    except OSError as err:
+        raise ConfigEntryNotReady(f"Could not reach the hub at {api.host}: {err}") from err
+
+
+def _devices_in(discovery: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """The sub-devices of an `eps` reply (LI §3.3.2); firmware sends them as
+    a list or as an object."""
+    msg = discovery.get("msg")
+    if isinstance(msg, list):
+        return msg
+    if isinstance(msg, dict):
+        return [device for device in msg.values() if isinstance(device, dict)]
+    return []
+
+
+async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) -> None:
+    """Set up LifeSmart Local from a config entry.
+
+    R23 (2026-11-05, minimum HA 2026.11): the config entry functions return
+    None and fail by raising (dev blog 2026-10-23). Repair issues carry
+    `config_entry_id`, so HA deletes them when the entry is removed and hides
+    them while it is disabled (dev blog 2026-10-28).
+
+    Everything that has to end with the entry is handed to
+    `entry.async_on_unload`. Home Assistant calls those on unload and also
+    when setup raises, last one first. The socket used to be closed only
+    where a failure was expected: any other one left it open, and every later
+    start failed with "address already in use".
+    """
+    api = _api_for(entry)
+    entry.async_on_unload(api.async_stop)
+    discovery = await _async_first_answer(api)
+    _LOGGER.debug("Raw discovery response: %s", discovery)
 
     # R34 (quality scale `test-before-setup`): say what is wrong instead of
     # loading with no devices, which is what every hub error did before.
     failure = _setup_failure(discovery)
     if failure is not None:
-        await api.async_stop()
         raise failure
 
-    devices = []
-    msg_data = discovery.get("msg")
-    if isinstance(msg_data, list):
-        devices = msg_data
-    elif isinstance(msg_data, dict):
-        devices = [dev for dev in msg_data.values() if isinstance(dev, dict)]
-
+    devices = _devices_in(discovery)
     if not devices:
         # Code 0 and nothing paired: the hub's own entities still work.
         _LOGGER.info("The LifeSmart hub at %s reports no sub-devices", entry.data["host"])
@@ -301,8 +335,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
 
     # Phase 1 / R9: hub identity (cfg:getver) feeds every hub-level entity
     # from one cached dict. D4 (R25): a coordinator re-reads it, and the hub
-    # time zone, once a day. Failures are non-fatal — the hub entities show
-    # the last known values and D17 raises a repair issue.
+    # time zone, once a day. Failures are non-fatal: a warning is logged and
+    # the hub entities show the last known values, or "unknown" (R36).
     # R28: only cfg:getver is read here. cfg:timezone is read in the
     # background once setup is done — a hub that does not answer it would
     # otherwise hold up every start for two timeouts.
@@ -365,7 +399,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
         availability=HubAvailability(entry.data["host"]),
     )
     entry.runtime_data = runtime
-    unsubs = runtime.unsubs
 
     @callback
     def _on_hub_info() -> None:
@@ -378,7 +411,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
             update["sw_version"] = kwargs["sw_version"]
         dev_reg.async_update_device(hub_device.id, **update)
 
-    unsubs.append(hub_coordinator.async_add_listener(_on_hub_info))
+    entry.async_on_unload(hub_coordinator.async_add_listener(_on_hub_info))
 
     # D14 (2026-05-24): R10's unique_id migration is now handled by
     # async_migrate_entry below — fires when ConfigEntry.version < 2. We
@@ -389,11 +422,35 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
     _migrate_unique_ids(hass, entry, devices)
     _migrate_entity_ids(hass, entry)
 
-    local_ip = await hass.async_add_executor_job(_get_local_ip_for_target, entry.data["host"])
+    push_refused = False
+
+    async def _async_subscribe() -> Any:
+        """Ask the hub to send its events here (LI §4: for 300 s).
+
+        This machine's address is looked up every time. It can change while
+        Home Assistant runs, and the hub would go on sending to the old one.
+        """
+        nonlocal push_refused
+        local_ip = _get_local_ip_for_target(await api.async_hub_address())
+        reply = await api.configure_event_service(local_ip, api.local_port)
+        if isinstance(reply, dict) and reply.get("code") == 0:
+            push_refused = False
+        elif not push_refused and rejection(reply) != REJECTED_TOKEN:
+            # Once, not every 90 seconds. A rejected token has its own notice.
+            push_refused = True
+            _LOGGER.warning(
+                "The hub at %s does not accept the subscription to its events: %s. Changes made "
+                "outside Home Assistant only show with the 15 minute poll", api.host, reply,
+            )
+        return reply
+
     try:
-        await api.configure_event_service(local_ip, api.local_port)
-    except (asyncio.TimeoutError, OSError, KeyError, ValueError) as err:
-        _LOGGER.warning("Failed to configure OpenDev event service: %s", err)
+        await _async_subscribe()
+    except OSError as err:  # no answer (TimeoutError), or not sent
+        _LOGGER.warning(
+            "Could not subscribe to the events of the hub at %s (%r); trying again in 90 seconds",
+            api.host, err,
+        )
 
     # Setup reached this point, so the hub answered: drop any issue left from
     # before a restart / reload.
@@ -404,11 +461,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
     async def _refresh_notify(_now: Any) -> None:
         # The 90 s re-subscription (LI §4: expires after 300 s) doubles as the
         # hub heartbeat for the `hub_unreachable` repair issue (R19).
-        reply: Any = None
         try:
-            reply = await api.configure_event_service(local_ip, api.local_port)
-        except (asyncio.TimeoutError, OSError) as err:
-            _LOGGER.debug("Failed to refresh OpenDev event service: %s", err)
+            reply = await _async_subscribe()
+        except OSError as err:  # no answer (TimeoutError), or not sent
+            _LOGGER.debug("Failed to refresh OpenDev event service: %r", err)
             # R32: two of these in a row make the hub's entities unavailable
             # (availability.py logs it once); five minutes raise the issue.
             runtime.availability.record_failure(f"it is not answering ({type(err).__name__})")
@@ -426,9 +482,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
                     },
                 )
             return
-        except (KeyError, ValueError) as err:
-            # The hub answered; the payload was odd. Reachable.
-            _LOGGER.debug("Unexpected OpenDev event service reply: %s", err)
         # The hub answered: it is reachable, whatever it said.
         if reachability.record_success():
             ir.async_delete_issue(hass, DOMAIN, issue_id_unreachable)
@@ -440,11 +493,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
             runtime.availability.record_failure("it rejects the token (code 101)")
             entry.async_start_reauth(hass)
             return
+        if runtime.availability.missed or not coordinator.last_update_success:
+            # What changed meanwhile was not pushed. Read it before the
+            # entities are available again, so that they do not come back
+            # with old values. This also restarts the 15 minute poll, which
+            # Home Assistant stops when the token is rejected.
+            await coordinator.async_request_refresh()
         # availability.py logs "available again" once, and only after it
         # logged the outage.
         runtime.availability.record_success()
 
-    unsubs.append(async_track_time_interval(hass, _refresh_notify, timedelta(seconds=90)))
+    entry.async_on_unload(
+        async_track_time_interval(hass, _refresh_notify, timedelta(seconds=90))
+    )
 
     # D6 (R25): reload when the hub reports a paired or removed sub-device.
     known = {d["me"] for d in devices if isinstance(d, dict) and isinstance(d.get("me"), str)}
@@ -473,8 +534,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) ->
             pending_reload[0]()
             pending_reload[0] = None
 
-    unsubs.append(api.register_report_listener(_on_report))
-    unsubs.append(_cancel_pending_reload)
+    entry.async_on_unload(_cancel_pending_reload)
+    entry.async_on_unload(api.register_report_listener(_on_report))
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -516,7 +577,7 @@ async def _async_fetch_scenes(api: LifeSmartAPI) -> List[Dict[str, Any]]:
     try:
         response = await api.get_scene_list()
     except (asyncio.TimeoutError, OSError, KeyError, ValueError, TypeError) as err:
-        _LOGGER.warning("Failed to fetch scene list: %s", err)
+        _LOGGER.warning("Failed to fetch scene list: %r", err)
         return []
     if not isinstance(response, dict) or response.get("code") != 0:
         _LOGGER.debug("Scene list call returned non-zero code: %s", response)
@@ -552,35 +613,15 @@ async def async_migrate_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) 
 
     if entry.version == 1:
         # We need agt info to migrate. Spin up a transient API just for eps.
-        api = LifeSmartAPI(
-            host=entry.data["host"],
-            model=entry.data.get("model", "OD_ALI_TECH"),
-            token=entry.data["token"],
-            timeout=API_TIMEOUT,
-            local_port=entry.data.get("local_port", 0),
-        )
-        devices: list = []
+        # It is closed here: Home Assistant does not run `async_on_unload`
+        # after a failed migration.
+        api = _api_for(entry)
         try:
-            await api.async_start()
-            discovery = await api.discover_devices()  # corrects code 101 itself (R34)
-            if isinstance(discovery, dict) and discovery.get("code") == 0:
-                msg = discovery.get("msg")
-                if isinstance(msg, list):
-                    devices = msg
-                elif isinstance(msg, dict):
-                    devices = [d for d in msg.values() if isinstance(d, dict)]
-        except (asyncio.TimeoutError, OSError) as err:
-            _LOGGER.warning(
-                "Migration discovery failed (%s) — entry goes to SETUP_RETRY "
-                "and the migration is re-attempted later.", err,
-            )
-            raise ConfigEntryNotReady(f"Hub unreachable during migration: {err}") from err
+            discovery = await _async_first_answer(api)
         finally:
-            try:
-                await api.async_stop()
-            except (asyncio.TimeoutError, OSError):
-                pass
+            await api.async_stop()
 
+        devices = _devices_in(discovery) if discovery.get("code") == 0 else []
         if devices:
             _migrate_unique_ids(hass, entry, devices)
 
@@ -596,12 +637,11 @@ async def async_unload_entry(hass: HomeAssistant, entry: LifeSmartConfigEntry) -
     revives an issue the user ignored as soon as a reload re-creates it
     (dev blog 2026-10-28). It is linked to the entry instead, and setup
     deletes it once the hub answers.
+
+    The rest (timers, listeners, the socket) Home Assistant releases next,
+    through `entry.async_on_unload`; see async_setup_entry.
     """
     await hass.config_entries.async_unload_platforms_or_raise(entry, PLATFORMS)
-    runtime = entry.runtime_data
-    for unsub in runtime.unsubs:
-        unsub()
-    await runtime.api.async_stop()
 
 
 async def async_remove_config_entry_device(
@@ -665,11 +705,6 @@ def _entry_for_call(hass: HomeAssistant, call: ServiceCall) -> LifeSmartConfigEn
         if entry.entry_id == entry_id:
             return entry
     raise ServiceValidationError(f"{entry_id} is not a loaded LifeSmart hub")
-
-
-def _raise_unless_ok(reply: Any, command: str) -> None:
-    if not isinstance(reply, dict) or reply.get("code") != 0:
-        raise HomeAssistantError(f"The hub rejected {command}: {reply}")
 
 
 def _sub_device_me(
@@ -737,24 +772,24 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def _handle_set_hub_timezone(call: ServiceCall) -> None:
         runtime = _entry_for_call(hass, call).runtime_data
-        reply = await runtime.api.set_hub_timezone(
-            call.data["timezone"], call.data["daylight_saving"]
+        await async_command(
+            runtime.api.set_hub_timezone(call.data["timezone"], call.data["daylight_saving"]),
+            "cfg:timezone",
         )
-        _raise_unless_ok(reply, "cfg:timezone")
         await runtime.hub_coordinator.async_request_refresh()
 
     async def _handle_rename_device(call: ServiceCall) -> None:
         entry = _entry_for_call(hass, call)
         me = _sub_device_me(hass, entry, call.data.get("device_id"))
-        reply = await entry.runtime_data.api.set_device_name(call.data["name"], me)
-        _raise_unless_ok(reply, "cfg:devname")
+        await async_command(
+            entry.runtime_data.api.set_device_name(call.data["name"], me), "cfg:devname"
+        )
         # Device names come from `eps` at setup; reload to show the new one.
         hass.config_entries.async_schedule_reload(entry.entry_id)
 
     async def _handle_upgrade_hub_firmware(call: ServiceCall) -> None:
         entry = _entry_for_call(hass, call)
-        reply = await entry.runtime_data.api.upgrade_hub(call.data["reboot"])
-        _raise_unless_ok(reply, "cfg:upgrade")
+        await async_command(entry.runtime_data.api.upgrade_hub(call.data["reboot"]), "cfg:upgrade")
 
     async def _handle_factory_reset_hub(call: ServiceCall) -> None:
         entry = _entry_for_call(hass, call)
@@ -762,12 +797,10 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError("Set confirm to true to factory-reset the hub")
         _LOGGER.warning("Sending cfg:reset — %s returns to factory settings", entry.title)
         try:
-            reply = await entry.runtime_data.api.factory_reset_hub()
-        except asyncio.TimeoutError:
+            await async_command(entry.runtime_data.api.factory_reset_hub(), "cfg:reset")
+        except HubDidNotAnswer:
             # Like cfg:reboot, the hub may restart before it answers.
             _LOGGER.info("cfg:reset got no reply; the hub is probably restarting")
-            return
-        _raise_unless_ok(reply, "cfg:reset")
 
     entry_field = {vol.Required(ATTR_CONFIG_ENTRY_ID): str}
 
@@ -933,7 +966,7 @@ def _migrate_entity_ids(hass: HomeAssistant, entry: LifeSmartConfigEntry) -> Non
             continue
         # R17: lower() FIRST, same order as generate_entity_id / remote._slugify.
         # Without it every uppercase letter matched [^a-z0-9_] and became '_',
-        # mangling mixed-case ids (e.g. remote.tv_AzQ..8-Gqz_7D01 -> tv_z_w_8_qz_7_01).
+        # mangling mixed-case ids (remote.tv_AbC-dEf_7D01 became remote.tv_b_d_f_7_01).
         fixed_obj = re.sub(r"[^a-z0-9_]", "_", obj.lower())
         fixed_obj = re.sub(r"_+", "_", fixed_obj).strip("_")
         if not fixed_obj or fixed_obj == obj:

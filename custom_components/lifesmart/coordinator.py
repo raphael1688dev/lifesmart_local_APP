@@ -67,7 +67,7 @@ class LifeSmartCoordinator(DataUpdateCoordinator[Dict[str, Dict[str, Any]]]):
         except (asyncio.TimeoutError, OSError) as err:
             # HA 2026.12 (core #188683): an unreachable hub is expected
             # unavailability, logged at info level instead of error.
-            raise UpdateFailedUnreachable(f"Hub unreachable: {err}") from err
+            raise UpdateFailedUnreachable(f"Hub unreachable: {err!r}") from err
 
         if not isinstance(response, dict):
             raise UpdateFailed(f"Unexpected discovery response shape: {type(response).__name__}")
@@ -167,7 +167,7 @@ class LifeSmartHubCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
             if version is None:
                 _LOGGER.warning("cfg:getver returned non-zero or unexpected shape: %s", reply)
         except (asyncio.TimeoutError, OSError, KeyError, ValueError) as err:
-            _LOGGER.warning("Failed to query hub version (cfg:getver): %s", err)
+            _LOGGER.warning("Failed to query hub version (cfg:getver): %r", err)
         if version is not None:
             info.update(version)
         info["version_ok"] = version is not None
@@ -180,7 +180,7 @@ class LifeSmartHubCoordinator(DataUpdateCoordinator[Dict[str, Any]]):
         try:
             timezone = parse_timezone(await self._api.get_hub_timezone())
         except (asyncio.TimeoutError, OSError, KeyError, ValueError) as err:
-            _LOGGER.debug("Failed to query hub time zone (cfg:timezone): %s", err)
+            _LOGGER.debug("Failed to query hub time zone (cfg:timezone): %r", err)
             return {}
         return timezone or {}
 

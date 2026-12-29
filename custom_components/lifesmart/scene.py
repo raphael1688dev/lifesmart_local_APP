@@ -11,7 +11,6 @@ parameter-free triggers (§5.2). Group switch / light scenes (`groupsw`,
 R25: the scene list is read once in __init__.py and shared by the three
 platforms.
 """
-import asyncio
 import logging
 import re
 from typing import Any, Dict, List, Optional, override
@@ -21,6 +20,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .availability import HubAvailability
+from .commands import async_command
 from .entity import LifeSmartEntity
 from .models import LifeSmartConfigEntry
 
@@ -93,14 +93,8 @@ class LifeSmartScene(LifeSmartEntity, Scene):
 
     @override
     async def async_activate(self, **kwargs: Any) -> None:
-        """Fire the scene via cfg:doscene."""
+        """Fire the scene via doscene; raise if the hub refuses or does not answer."""
         _LOGGER.debug("Activating LifeSmart scene %s (%s)", self._scene_id, self._attr_name)
-        try:
-            response = await self._api.trigger_scene(self._scene_id)
-            if isinstance(response, dict) and response.get("code") != 0:
-                _LOGGER.warning(
-                    "Scene %s returned non-zero code: %s",
-                    self._scene_id, response,
-                )
-        except (asyncio.TimeoutError, OSError, KeyError, ValueError, TypeError) as err:
-            _LOGGER.error("Failed to trigger scene %s: %s", self._scene_id, err)
+        await async_command(
+            self._api.trigger_scene(self._scene_id), f"the command to run {self.entity_id}"
+        )

@@ -12,7 +12,7 @@ import pytest
 import lifesmart
 from lifesmart.remote import async_setup_entry as remote_setup
 
-from .fakes import FakeAPI, loaded_hub, make_env, runtime, setup, unload
+from .fakes import FakeAPI, finish_background, loaded_hub, make_env, runtime, setup, unload
 
 ServiceValidationError = lifesmart.ServiceValidationError
 HomeAssistantError = lifesmart.HomeAssistantError
@@ -123,4 +123,6 @@ def test_remote_setup_records_which_remotes_the_hub_has(env, monkeypatch):
     monkeypatch.setattr(FakeAPI, "get_remote_list", remote_list)
     setup(env)
     asyncio.run(remote_setup(env.hass, env.entry, lambda entities: None))
+    assert runtime(env).remote_ids == set()   # the entities do not wait for it
+    finish_background(env)
     assert runtime(env).remote_ids == {"AI_IR_2713_1", "AI_IR_2713_2"}

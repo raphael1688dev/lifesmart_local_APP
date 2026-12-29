@@ -54,9 +54,9 @@ def test_idx_none_explicit_vs_missing() -> None:
 
 def test_sanitizes_hyphen_in_agt() -> None:
     """agt tokens with '-' must produce HA-valid entity_ids (2027.2 will reject '-')."""
-    result = generate_entity_id("SL_SW_ND2", "AzQAAPWwAAEAAA8-Gqz", "w_A21D", "L2")
+    result = generate_entity_id("SL_SW_ND2", "TbHUBBMxMADEUP7-Pqr", "s_A21D", "L2")
     assert "-" not in result
-    assert result == "sl_sw_nd2_azqaapwwaaeaaa8_gqz_w_a21d_l2"
+    assert result == "sl_sw_nd2_tbhubbmxmadeup7_pqr_s_a21d_l2"
 
 
 def test_sanitizes_other_invalid_chars() -> None:

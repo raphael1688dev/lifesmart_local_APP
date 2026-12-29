@@ -35,13 +35,21 @@ def _runtime(entry: LifeSmartConfigEntry) -> LifeSmartData | None:
     return getattr(entry, "runtime_data", None)
 
 
+def _devices(runtime: LifeSmartData | None) -> list[dict[str, Any]]:
+    """The devices as the hub last listed them: the 15 minute poll, or the
+    list from setup until there is one."""
+    if runtime is None:
+        return []
+    return list(runtime.coordinator.data.values()) if runtime.coordinator.data else runtime.devices
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: LifeSmartConfigEntry
 ) -> dict[str, Any]:
     """Return diagnostics for a config entry."""
     runtime = _runtime(entry)
 
-    devices = runtime.devices if runtime else []
+    devices = _devices(runtime)
     hub_info = runtime.hub_info if runtime else {}
     host = runtime.host if runtime else ""
 
@@ -81,7 +89,7 @@ async def async_get_device_diagnostics(
     for entries older than R25). We try both shapes.
     """
     runtime = _runtime(entry)
-    devices = runtime.devices if runtime else []
+    devices = _devices(runtime)
 
     # Try to find a matching sub-device by `me`.
     target_me: str | None = None

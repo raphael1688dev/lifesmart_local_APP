@@ -1,7 +1,8 @@
 """Finding hubs on the LAN and identifying entries by hub id (R43).
 
-The replies below are the bytes the user's two hubs sent on 2026-11-13
-(Smart Station `LSJZX1K` and DEFED `LSDEFED`, firmware 1.0.94p10).
+The replies below have the fields, in the order, that two real hubs sent
+(Smart Station `LSJZX1K` and DEFED `LSDEFED`, firmware 1.0.94p10). The ids,
+names and addresses are made up; ids do look like this, `-` and `_` included.
 """
 from datetime import timedelta
 from unittest.mock import patch
@@ -22,20 +23,20 @@ from custom_components.lifesmart.discovery import async_discover_hubs as real_di
 from . import hub as sim_hub
 from .conftest import HOST, HUB_ID, MODEL, TOKEN, make_entry
 
-REPLY_1F = b"LSID=A3YAAABDAGcTRzAzMDM3OQ\nMGAMOD=LSJZX1K\nWLAN=WPA\nNAME=SS-1F\nMGAFWVER=1312\nVER=1.0.94p10"
-REPLY_2F = b"LSID=AzQAAPwwaAEAAA8-GQz__w\nMGAMOD=LSDEFED\nWLAN=NA\nNAME=DEFED-2F\nVER=1.0.94p10\nMGAFWVER=3366"
+REPLY_1F = b"LSID=B7TESTHUBAaBCcDdEFG3HJ\nMGAMOD=LSJZX1K\nWLAN=WPA\nNAME=Hub-A\nMGAFWVER=1312\nVER=1.0.94p10"
+REPLY_2F = b"LSID=TbHUBBxyzMADEU7-PQr__s\nMGAMOD=LSDEFED\nWLAN=NA\nNAME=Hub-B\nVER=1.0.94p10\nMGAFWVER=3366"
 
 
 # --- reading a reply (LI §2) -----------------------------------------------------------
 
-def test_the_replies_of_the_users_hubs():
-    assert parse_reply(REPLY_1F, "192.168.88.53") == DiscoveredHub(
-        host="192.168.88.53", hub_id="A3YAAABDAGcTRzAzMDM3OQ",
-        model="LSJZX1K", name="SS-1F", version="1.0.94p10",
+def test_replies_like_the_measured_ones():
+    assert parse_reply(REPLY_1F, "192.168.1.61") == DiscoveredHub(
+        host="192.168.1.61", hub_id="B7TESTHUBAaBCcDdEFG3HJ",
+        model="LSJZX1K", name="Hub-A", version="1.0.94p10",
     )
-    assert parse_reply(REPLY_2F, "192.168.88.13") == DiscoveredHub(
-        host="192.168.88.13", hub_id="AzQAAPwwaAEAAA8-GQz__w",
-        model="LSDEFED", name="DEFED-2F", version="1.0.94p10",
+    assert parse_reply(REPLY_2F, "192.168.1.62") == DiscoveredHub(
+        host="192.168.1.62", hub_id="TbHUBBxyzMADEU7-PQr__s",
+        model="LSDEFED", name="Hub-B", version="1.0.94p10",
     )
 
 
@@ -47,7 +48,7 @@ def test_the_replies_of_the_users_hubs():
     b"",
 ])
 def test_anything_else_is_not_a_hub(data):
-    assert parse_reply(data, "192.168.88.1") is None
+    assert parse_reply(data, "192.168.1.1") is None
 
 
 def test_the_spec_s_line_ends_too():
@@ -58,7 +59,7 @@ def test_the_spec_s_line_ends_too():
 # --- the search itself ------------------------------------------------------------------
 
 class _FakeEndpoint:
-    """Stands in for the UDP socket: answers each search like the user's
+    """Stands in for the UDP socket: answers each search like the measured
     hubs did, twice per hub, to the port the search came from."""
 
     def __init__(self, protocol, replies, send_error=None):
@@ -75,14 +76,14 @@ class _FakeEndpoint:
         for host, reply in self.replies:
             self.protocol.datagram_received(reply, (host, 12345))
             self.protocol.datagram_received(reply, (host, 12345))
-        self.protocol.datagram_received(data, ("192.168.88.251", 44001))
+        self.protocol.datagram_received(data, ("192.168.1.10", 44001))
 
     def close(self):
         self.closed = True
 
 
 async def _search(hass, *, replies=(), endpoint_error=None, send_error=None,
-                  addresses=("192.168.88.255", "255.255.255.255")):
+                  addresses=("192.168.1.255", "255.255.255.255")):
     from ipaddress import IPv4Address
 
     endpoints = []
@@ -108,14 +109,35 @@ async def _search(hass, *, replies=(), endpoint_error=None, send_error=None,
 
 async def test_a_search_finds_each_hub_once(hass):
     hubs, (endpoint,) = await _search(hass, replies=[
-        ("192.168.88.53", REPLY_1F), ("192.168.88.13", REPLY_2F),
+        ("192.168.1.61", REPLY_1F), ("192.168.1.62", REPLY_2F),
     ])
-    assert sorted(h.name for h in hubs) == ["DEFED-2F", "SS-1F"]
+    assert sorted(h.name for h in hubs) == ["Hub-A", "Hub-B"]
     assert endpoint.sent == [
-        (b"Z-SEARCH * \r\n", ("192.168.88.255", 12345)),
+        (b"Z-SEARCH * \r\n", ("192.168.1.255", 12345)),
         (b"Z-SEARCH * \r\n", ("255.255.255.255", 12345)),
     ]
     assert endpoint.closed
+
+
+async def test_a_hub_that_answers_from_two_addresses(hass):
+    """Cable and Wi-Fi, say. One of them it is, and the one it is set up with
+    if that still answers: taking whichever came first gave the entry the
+    other address, and a reload, every 15 minutes."""
+    hub_id = parse_reply(REPLY_1F, "x").hub_id
+    both = [("192.168.1.61", REPLY_1F), ("192.168.1.71", REPLY_1F)]
+
+    async def found(replies):
+        return [h.host for h in (await _search(hass, replies=replies))[0]]
+    assert await found(both) == ["192.168.1.61"]          # not set up yet: the first
+    entry = MockConfigEntry(
+        domain=DOMAIN, version=2, unique_id=hub_id, data={"host": "192.168.1.71", "token": TOKEN},
+    )
+    entry.add_to_hass(hass)
+    assert await found(both) == ["192.168.1.71"]
+    assert await found(both[::-1]) == ["192.168.1.71"]
+    assert await found(both[:1]) == ["192.168.1.61"]      # the cable was unplugged
+    hass.config_entries.async_update_entry(entry, data={})     # as an ignored hub's entry
+    assert await found(both) == ["192.168.1.61"]
 
 
 async def test_a_search_that_cannot_start_or_send(hass):
@@ -141,13 +163,13 @@ async def _found(hass, *hubs):
     return hass.config_entries.flow.async_progress_by_handler(DOMAIN)
 
 
-NEW_HUB = DiscoveredHub(host=HOST, hub_id=HUB_ID, model="LSJZX1K", name="SS-1F", version="1.0.94p10")
+NEW_HUB = DiscoveredHub(host=HOST, hub_id=HUB_ID, model="LSJZX1K", name="Hub-A", version="1.0.94p10")
 
 
 async def test_a_new_hub_is_offered_and_set_up_with_its_token(hass, hub, setup_entry):
     (flow,) = await _found(hass, NEW_HUB)
     assert flow["context"]["source"] == SOURCE_INTEGRATION_DISCOVERY
-    assert flow["context"]["title_placeholders"] == {"name": "SS-1F"}
+    assert flow["context"]["title_placeholders"] == {"name": "Hub-A"}
     assert flow["step_id"] == "discovery_confirm"
 
     result = await hass.config_entries.flow.async_configure(flow["flow_id"], {"token": "short"})
@@ -156,7 +178,7 @@ async def test_a_new_hub_is_offered_and_set_up_with_its_token(hass, hub, setup_e
         flow["flow_id"], {"model": MODEL, "token": "WRONGTOKEN0000000000"},
     )
     assert result["errors"] == {"base": "invalid_auth"}
-    assert result["description_placeholders"] == {"host": HOST, "name": "SS-1F", "model": "LSJZX1K"}
+    assert result["description_placeholders"] == {"host": HOST, "name": "Hub-A", "model": "LSJZX1K"}
 
     result = await hass.config_entries.flow.async_configure(
         flow["flow_id"], {"model": MODEL, "token": TOKEN},
@@ -165,6 +187,19 @@ async def test_a_new_hub_is_offered_and_set_up_with_its_token(hass, hub, setup_e
     entry = result["result"]
     assert entry.unique_id == HUB_ID
     assert entry.data["host"] == HOST and entry.data["token"] == TOKEN
+
+
+async def test_adding_a_hub_by_hand_while_it_is_shown_as_discovered(hass, hub, setup_entry):
+    """The card used to stop it with "already in progress", whatever was
+    typed. It goes away once the hub is added."""
+    assert len(await _found(hass, NEW_HUB)) == 1
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": "user"})
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"host": HOST, "model": MODEL, "token": TOKEN},
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id == HUB_ID
+    assert hass.config_entries.flow.async_progress_by_handler(DOMAIN) == []
 
 
 async def test_the_same_hub_found_twice_is_offered_once(hass, hub):
@@ -176,7 +211,7 @@ async def test_a_configured_hub_at_its_address_is_left_alone(hass, sim):
     entry = make_entry()
     entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(entry, unique_id=sim_hub.AGT)
-    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="SS-1F")
+    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="Hub-A")
     assert await _found(hass, found) == []
     assert entry.data["host"] == sim_hub.HOST
 
@@ -186,7 +221,7 @@ async def test_a_configured_hub_at_a_new_address_is_followed(hass, sim, loaded):
     await hass.async_block_till_done(wait_background_tasks=True)
     assert loaded.unique_id == sim_hub.AGT        # adopted at setup
     apis = len(sim.apis)
-    moved = DiscoveredHub(host="192.168.1.77", hub_id=sim_hub.AGT, name="SS-1F")
+    moved = DiscoveredHub(host="192.168.1.77", hub_id=sim_hub.AGT, name="Hub-A")
     assert await _found(hass, moved) == []
     assert loaded.data["host"] == "192.168.1.77"
     assert len(sim.apis) == apis + 1               # reloaded
@@ -199,7 +234,7 @@ async def test_an_entry_from_before_r43_takes_the_id_when_found(hass, sim):
     entry = make_entry()
     entry.add_to_hass(hass)
     assert entry.unique_id == sim_hub.HOST
-    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="SS-1F")
+    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="Hub-A")
     assert await _found(hass, found) == []
     assert entry.unique_id == sim_hub.AGT
 
@@ -210,7 +245,7 @@ async def test_an_entry_at_that_address_with_another_id_is_not_changed(hass, sim
     entry = make_entry()
     entry.add_to_hass(hass)
     hass.config_entries.async_update_entry(entry, unique_id="ANOTHER_HUB_ID")
-    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="SS-1F")
+    found = DiscoveredHub(host=sim_hub.HOST, hub_id=sim_hub.AGT, name="Hub-A")
     assert await _found(hass, found) == []
     assert entry.unique_id == "ANOTHER_HUB_ID"
 
@@ -240,13 +275,13 @@ async def test_a_hub_with_nothing_paired_keeps_its_address_as_id(hass, sim):
     assert entry.unique_id == sim_hub.HOST
 
 
-async def test_the_same_hub_set_up_twice_raises_a_repair_issue(hass, sim):
+async def test_the_same_hub_set_up_twice_raises_a_repair_issue(hass, sim, dns):
     first = make_entry()
     first.add_to_hass(hass)
     hass.config_entries.async_update_entry(first, unique_id=sim_hub.AGT)
     second = MockConfigEntry(
         domain=DOMAIN, title="LifeSmart Hub (again)", version=2, unique_id="lifesmart-hub.lan",
-        data={**first.data, "host": "lifesmart-hub.lan"},
+        data={**first.data, "host": "lifesmart-hub.lan", "local_port": 50002},
     )
     second.add_to_hass(hass)
     await hass.config_entries.async_setup(second.entry_id)

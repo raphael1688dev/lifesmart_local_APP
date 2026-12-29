@@ -8,6 +8,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from .const import CMD_SET, CMD_GET
 from .coordinator import LifeSmartCoordinator
 from .availability import HubAvailability
+from .commands import async_command
 from .entity import LifeSmartDeviceEntity
 from . import generate_entity_id
 from .models import LifeSmartConfigEntry
@@ -158,39 +159,35 @@ class LifeSmartCover(LifeSmartDeviceEntity, CoverEntity):
         if self._set_closed(val):
             self._async_write_if_added()
 
+    async def _async_send(self, action: str, port: str, val: int) -> None:
+        """Set one control port; raise if the hub refuses or does not answer."""
+        _LOGGER.debug("Sending %s to cover: %s", action, self.entity_id)
+        # 官方規範：加入 tag: "m"
+        args = {
+            "tag": "m",
+            "me": self._device["me"],
+            "idx": port,
+            "type": TYPE_ON,
+            "val": val
+        }
+        await async_command(
+            self._api.send_command("ep", args, CMD_SET),
+            f"the command to {action} {self.entity_id}",
+        )
+
     @override
     async def async_open_cover(self, **kwargs: Any) -> None:
         """Open the cover."""
-        _LOGGER.debug("Opening cover: %s", self.entity_id)
-        # 官方規範：加入 tag: "m"
-        await self._api.send_command("ep", {
-            "tag": "m",
-            "me": self._device["me"],
-            "idx": PORT_1,
-            "type": TYPE_ON,
-            "val": 1
-        }, CMD_SET)
+        await self._async_send("open", PORT_1, 1)
 
     @override
     async def async_close_cover(self, **kwargs: Any) -> None:
         """Close the cover."""
-        _LOGGER.debug("Closing cover: %s", self.entity_id)
-        await self._api.send_command("ep", {
-            "tag": "m",
-            "me": self._device["me"],
-            "idx": PORT_2,
-            "type": TYPE_ON,
-            "val": 0 # 若原代碼 val:0 可運作則保留，若無效請改為 1
-        }, CMD_SET)
+        # 若原代碼 val:0 可運作則保留，若無效請改為 1
+        await self._async_send("close", PORT_2, 0)
 
     @override
     async def async_stop_cover(self, **kwargs: Any) -> None:
         """Stop the cover."""
-        _LOGGER.debug("Stopping cover: %s", self.entity_id)
-        await self._api.send_command("ep", {
-            "tag": "m",
-            "me": self._device["me"],
-            "idx": PORT_3,
-            "type": TYPE_ON,
-            "val": 0 # 若原代碼 val:0 可運作則保留，若無效請改為 1
-        }, CMD_SET)
+        # 若原代碼 val:0 可運作則保留，若無效請改為 1
+        await self._async_send("stop", PORT_3, 0)

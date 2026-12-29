@@ -19,7 +19,9 @@ from lifesmart.entity import LifeSmartDeviceEntity, LifeSmartEntity, LifeSmartHu
 from lifesmart.sensor import LifeSmartBatterySensor
 from lifesmart.switch import LifeSmartSwitch
 
-from .fakes import DEVICES, HOST, FakeAPI, make_env, runtime, setup
+from .fakes import (
+    DEVICES, HOST, FakeAPI, finish_background, make_env, runtime, setup, unload,
+)
 
 KITCHEN = DEVICES[0]  # me 2711, SL_SW_ND1, stat 1
 
@@ -38,6 +40,7 @@ def _all_entities(env):
         added = []
         asyncio.run(module.async_setup_entry(env.hass, env.entry, added.extend))
         found[platform] = added
+    finish_background(env)  # the IR remotes
     return found
 
 
@@ -119,13 +122,24 @@ def test_two_missed_heartbeats_mark_the_hub_unavailable(env):
     assert hub.available
 
 
-def test_a_hub_that_answers_oddly_is_still_available(env):
+@pytest.mark.parametrize("reply", [{"code": 10004}, {"no": "code"}, "bad payload", None])
+def test_a_hub_that_answers_oddly_is_still_available(env, reply):
     """An error code or a strange payload is an answer."""
     setup(env)
-    env.apis[0].notify_error = ValueError("bad payload")
+    env.apis[0].notify_reply = reply
     for _ in range(3):
         asyncio.run(env.issues.timer(None))
     assert runtime(env).availability.available
+
+
+def test_a_missed_heartbeat_is_remembered_until_the_next_answer():
+    """What __init__.py goes by to read the devices again."""
+    hub = HubAvailability(HOST)
+    assert not hub.missed
+    hub.record_failure()
+    assert hub.missed and hub.available
+    hub.record_success()
+    assert not hub.missed
 
 
 # --- every entity follows the hub -----------------------------------------------
@@ -181,7 +195,11 @@ def test_added_entities_write_their_state_when_the_hub_changes(env):
         hub.record_failure()
     assert [e.state_writes for e in entities] == [0] * len(entities)
     assert env.apis[0].state_listeners == {}
-    assert runtime(env).coordinator.listeners == []
+    # What is left is the remote platform's own; it goes with the entry.
+    coordinator = runtime(env).coordinator
+    assert len(coordinator.listeners) == 1
+    unload(env)
+    assert coordinator.listeners == []
 
 
 def test_an_entity_not_added_yet_does_not_write(env):

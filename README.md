@@ -52,7 +52,7 @@ To add a hub by hand, choose **Add integration → Local LifeSmart**. The setup 
 | OpenDev Model | The OpenDev **model** string LifeSmart assigned to you, for example `OD_XXX_XXX`. This is not the model printed on the hub. The form pre-fills `OD_ALI_TECH`; replace it if your assigned model is different. |
 | Token | The OpenDev **token** from the LifeSmart app. The form accepts 16–64 letters and digits. |
 
-The spec describes the model and token as a pair issued by LifeSmart (Local Interfaces spec §3.2). In practice the two hubs this was tested on — a Smart Station and a DEFED hub, firmware 1.0.94p10 — accept any model and check only the token. Enter the model you were given anyway; other firmware may differ. Before the hub answers, the same pair has to be entered in the LifeSmart app: **Smart → + → Smart Template Management → Add Template → Common Templates → OpenDev**, then fill in name, model, token and encrypt key (spec §1.1).
+The spec describes the model and token as a pair issued by LifeSmart (Local Interfaces spec §3.2). In practice the two hubs this was tested on — a Smart Station and a DEFED hub, firmware 1.0.94p10 — accept any model and check only the token. Enter the model you were given anyway; other firmware may differ. Before the hub answers, the same pair has to be entered in the LifeSmart app: **Smart → + → Smart Template Management → Add Template → Common Templates → OpenDev**, then fill in name, model, token and encrypt key (spec §1.1). If the hub still does not answer, restart it once; the spec asks for that when OpenDev is enabled by scanning a QR code (§1.2).
 
 **Changing settings later:** open the integration's menu and choose **Reconfigure** to change the IP, model or token. Home Assistant reloads the integration afterwards.
 
@@ -77,7 +77,7 @@ The spec describes the model and token as a pair issued by LifeSmart (Local Inte
 | `event` | `SL_MC_ND1/2/3` (buttons `B1`–`B3`), `SL_SC_BB` CUBE Clicker (button `B`) | Button events: press and release |
 | `event` | `SL_SC_BB_V2` CUBE Clicker, new version (button `BN`) | Button events: single press, double press, press and hold |
 | `cover` | `SL_P` MINS curtain motor controller | Open / close / stop |
-| `remote` | `SL_P_IR` SPOT (mini), 922 RF version | One remote entity per SPOT, carrying every IR remote configured on it |
+| `remote` | `SL_P_IR` SPOT (mini), 922 RF version | One remote entity per SPOT, carrying every IR remote configured on it. It is always shown as on; turning it on or off does nothing. |
 | `sensor` | `SL_NATURE` | Temperature from channel `T` (raw value ÷ 10 = °C) |
 | `sensor` | `SL_SW_ND*`, `SL_MC_ND*`, `SL_SC_BB*` (channel `V`); `SL_P` (channel `P8`) | Battery, only when the device actually reports the channel |
 | `sensor` | Every sub-device that reports `lDbm` | Signal strength in dBm (diagnostic). **Disabled by default** from `20261111r7`: enable it on the device page if you want it. Sensors that already existed stay enabled. |
@@ -103,10 +103,29 @@ Sub-device entity IDs follow `<platform>.<devtype>_<agt>_<me>_<channel>`, all lo
 ## How data is updated
 
 - **Push.** The hub sends a message to Home Assistant whenever a device changes, so switches, curtains, buttons and connectivity update at once. The integration renews this subscription every 90 seconds; the hub drops it after 300 seconds without renewal.
-- **Fallback poll.** Every 15 minutes the integration asks the hub for the full device list, in one request, in case a push message was lost. Sensors, connectivity and curtains follow it.
+- **Fallback poll.** Every 15 minutes the integration asks the hub for the full device list, in one request, in case a push message was lost. Switches, curtains, sensors and connectivity follow it. After the hub has missed a renewal the list is read as soon as it answers again, so what changed in the meantime is not left waiting for the next poll.
 - **Hub information.** Firmware, OS, model and time zone are read at startup and once a day.
 - **Unavailable.** Entities show *Unavailable* instead of their last value in two cases. When the hub misses two renewals in a row (about three minutes at most), all of that hub's entities are unavailable until it answers again, which is noticed within 90 seconds; each change is written to the log once. When the hub reports one device as offline, that device's entities are unavailable, except its Connectivity sensor, which shows *Disconnected*.
-- **Read once.** The device list, IR remotes and scenes are read when the integration starts. A device paired or removed later triggers a reload; a new scene or IR remote needs a reload from the integration's menu.
+- **Read once.** The device list, IR remotes and scenes are read when the integration starts. If the IR remotes cannot be read then, that is tried again after each poll. A device paired or removed later triggers a reload; a new scene or IR remote needs a reload from the integration's menu.
+
+## When a command fails
+
+When the hub refuses a command, does not answer it, or cannot be reached, the action fails and Home Assistant shows the reason. This goes for switches, curtains, scenes, group scenes, the reboot button and the `lifesmart` actions. Two cases are told apart from a failure: a switch command the hub does not answer succeeds if the switch turns out to have changed, and after a reboot or factory reset no answer is needed, because the hub may restart before it sends one.
+
+An automation or script stops at an action that fails. Add `continue_on_error: true` to a step to go on with the next one anyway:
+
+```yaml
+actions:
+  - action: switch.turn_off
+    target:
+      entity_id: switch.sl_sw_nd3_xxxx_7d01_l1
+    continue_on_error: true
+  - action: notify.persistent_notification
+    data:
+      message: "This runs even if the switch did not react."
+```
+
+`remote.send_command` does not report failures yet.
 
 ## Examples
 
@@ -191,7 +210,9 @@ Nothing is changed on the hub. It stops sending events to Home Assistant within 
 - **"Reauthentication required" on the integration.** The hub rejected the stored token, at startup or while running. Open the notice and enter the current token. While it is pending, the hub's entities are unavailable.
 - **No devices found on the hub.** The hub accepted the token but has no sub-devices paired. Pair a device in the LifeSmart app first.
 - **The hub answered, but not with a device list.** The reply is written to the Home Assistant log; please attach it to an issue.
-- **Integration shows "Retrying setup".** The hub did not answer at startup, or answered the device list request with an error; the message next to it says which. Home Assistant retries on its own. If the hub is not answering, check power and network.
+- **Integration shows "Retrying setup".** The message next to it says why: the hub did not answer, its address could not be found or reached, the UDP port could not be opened, or the hub answered with an error. Home Assistant retries on its own. If the hub is not answering, check power and network.
+- **An automation stops at a LifeSmart switch, curtain or scene.** The command failed; the automation's trace shows the reason. See [When a command fails](#when-a-command-fails).
+- **The log says the hub does not accept the subscription to its events.** The hub refuses to send changes, so Home Assistant only sees them with the 15-minute poll. Commands still work. Please open an issue with the reply from the log.
 - **Every entity of a hub shows "Unavailable".** The hub stopped answering. Check power and network; the entities return by themselves within 90 seconds of the hub answering. The log has one line for when it stopped and one for when it came back.
 - **One device's entities show "Unavailable".** The hub reports that device as offline (its Connectivity sensor shows *Disconnected*). Check the device's power or battery and its distance from the hub. If the device works in the LifeSmart app while Home Assistant shows it unavailable, please open an issue with the diagnostics file.
 - **Repairs: "The same LifeSmart hub is set up twice".** Two entries talk to the same hub (for example added once by IP and once by hostname, before hubs were recognised by their id). Delete one of them from the integration's page.
@@ -213,8 +234,8 @@ Nothing is changed on the hub. It stops sending events to Home Assistant within 
 - The curtain's position is read from channel `P1`. The spec does not say which channel reports curtain state, so this is not verified on hardware.
 - Group scenes (`groupsw`, `grouphw`, `grouprgbw`) are on/off only. The hub does not report their state, so Home Assistant shows the last command it sent. Setting a group's colour is not supported: the spec does not say which parameter carries it.
 - The scene trigger parameters follow the spec's example and have not been tested on every scene type.
-- Scenes, group scenes, button events, and the rename, upgrade and factory-reset actions were written from the spec and have not been run against a real hub. `set_hub_timezone` has: it works on a Smart Station and a DEFED hub (firmware 1.0.94p10) from `20261110r1`. Up to `20261110r0` the request signature was built wrongly for scene triggers, for `set_hub_timezone`, and for `upgrade_hub_firmware` with `reboot`, so those very likely failed. The spec does not say how a scene trigger is signed; if one fails, please open an issue with the diagnostics file.
-- The spec gives no example of the hub's "device paired" / "device removed" messages. The automatic reload follows the documented field names and has not been tested on hardware.
+- Scenes, group scenes, button events, curtain commands, sending IR commands, the reboot button, and the rename, upgrade and factory-reset actions were written from the spec and have not been run against a real hub. `set_hub_timezone` has: it works on a Smart Station and a DEFED hub (firmware 1.0.94p10) from `20261110r1`. Up to `20261110r0` the request signature was built wrongly for scene triggers, for `set_hub_timezone`, and for `upgrade_hub_firmware` with `reboot`, so those very likely failed. The spec does not say how a scene trigger is signed; if one fails, please open an issue with the diagnostics file.
+- The spec gives no example of the hub's "device paired" / "device removed" messages. The automatic reload follows the documented field names. For a paired device it has worked twice on a DEFED hub; for a removed device it has not been tested on hardware.
 - Marking a device's entities unavailable follows the spec's `stat` field (1 online, 0 offline). No device has been seen offline on the hubs this was tested with, so that path is not verified on hardware. Only an explicit 0 counts; a missing or unexpected value leaves the entities usable.
 - IR remotes are supported only through `SL_P_IR` (SPOT mini).
 
@@ -224,10 +245,10 @@ The integration renames affected entities in the registry automatically. Home As
 
 | Release | What changed | Who is affected |
 |---|---|---|
-| `20260523r6` | Remote IDs went from `remote.<name>_<me>` to `remote.<name>_<agt>_<me>` | Everyone with a remote |
+| `20260601r1` | Remote IDs went from `remote.<name>_<me>` to `remote.<name>_<agt>_<me>` | Everyone with a remote |
 | `20260803r0` | A `-` in an entity ID became `_` | Hubs whose ID (`agt`) contains `-` |
 | `20260913r0` | Same fix for remote entity IDs | Hubs whose ID contains `-`, with a remote |
-| `20260913r1` | Mixed-case legacy IDs are lowercased instead of mangled | Installs older than `20260523r6` upgrading directly |
+| `20260913r1` | Mixed-case legacy IDs are lowercased instead of mangled | Installs older than `20260601r1` upgrading directly |
 
 **Coming from an old `lls` build:** remove the old integration entry first, add **Local LifeSmart**, then delete the orphaned `lls_*` entities.
 
@@ -250,7 +271,7 @@ python3.14 -m venv .venv && .venv/bin/pip install pytest && .venv/bin/pytest tes
 `tests_ha/` runs the integration inside a real Home Assistant, using Home Assistant's own test package [pytest-homeassistant](https://github.com/home-assistant/core/tree/dev/packages/pytest-homeassistant), whose version matches the Home Assistant release it runs. The hub is simulated at the datagram level (`tests_ha/hub.py`), so the integration's own code builds, signs, sends and parses every message. CI fails if any line of `config_flow.py` is not covered, or if coverage of the whole integration is not above 95 %. Keep it in its own virtual environment: it is a pytest plugin that loads automatically, and `tests/` replaces Home Assistant with stubs.
 
 ```bash
-python3.14 -m venv .venv-ha && .venv-ha/bin/pip install "pytest-homeassistant[bluetooth]==2026.12.3" pytest-cov
+python3.14 -m venv .venv-ha && .venv-ha/bin/pip install "pytest-homeassistant[bluetooth]==2026.12.4" pytest-cov
 ```
 
 ```bash

@@ -153,9 +153,11 @@ def test_reboot_schedules_a_reload(monkeypatch, reply):
     assert reloads == ["entry1"]
 
 
-def test_rejected_reboot_does_not_reload(monkeypatch):
-    btn, timers, _ = _button(monkeypatch, {"code": 5})
-    asyncio.run(btn.async_press())
+@pytest.mark.parametrize("reply", [{"code": 5}, OSError("network down")])
+def test_rejected_or_unsent_reboot_fails_and_does_not_reload(monkeypatch, reply):
+    btn, timers, _ = _button(monkeypatch, reply)
+    with pytest.raises(HomeAssistantError, match="cfg:reboot"):
+        asyncio.run(btn.async_press())
     assert not timers.active()
 
 

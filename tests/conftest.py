@@ -155,6 +155,8 @@ def _install_ha_stubs() -> None:
 
         def __init__(self, *a, **kw) -> None:
             self.data = None
+            self.last_update_success = True
+            self.refreshes = 0
             self.listeners: list = []  # R25: tests fire these by hand
             # R30: a coordinator that does not pass `config_entry` gets None
             # here; test_r28_review.py checks both coordinators pass the entry.
@@ -165,11 +167,12 @@ def _install_ha_stubs() -> None:
             return lambda: self.listeners.remove(cb) if cb in self.listeners else None
 
         async def async_request_refresh(self) -> None:
-            pass
+            self.refreshes += 1
 
         def async_set_updated_data(self, data) -> None:
             # R28: like the real one, tell the listeners.
             self.data = data
+            self.last_update_success = True
             for listener in list(self.listeners):
                 listener()
 

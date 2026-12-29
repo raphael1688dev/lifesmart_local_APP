@@ -1,9 +1,10 @@
 """A LifeSmart hub, simulated at the datagram level (R40).
 
-The integration's real `LifeSmartAPI` is used unchanged except for where the
-socket would be opened: `async_start` installs a transport that hands each
-datagram to this hub instead of the network. So message building, signing,
-the resend rules, reply matching and NOTIFY parsing all run for real.
+The integration's real `LifeSmartAPI` is used unchanged except for the
+socket: `async_start` gets a transport that hands each datagram to this hub
+instead of the network. So opening and closing, message building, signing,
+the resend rules, reply matching and NOTIFY parsing all run for real. Like a
+real socket, a port can be open only once at a time.
 
 What the hub does is taken from the spec and from what was measured on the
 user's two hubs (Smart Station `LSJZX1K` and DEFED `LSDEFED`, firmware
@@ -22,13 +23,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import errno
 import hashlib
 import json
 import struct
 import time
 from typing import Any, Callable
+from unittest.mock import patch
 
-from custom_components.lifesmart.api import LifeSmartAPI, _LifeSmartDatagramProtocol
+from custom_components.lifesmart.api import LifeSmartAPI
 
 HOST = "192.168.1.50"
 LOCAL_IP = "192.168.1.10"
@@ -36,6 +39,7 @@ MODEL = "OD_TEST_MODEL"
 TOKEN = "0123456789abcdefABCD"
 BOUND_PORT = 50001
 TIMEOUT = 0.05  # seconds, see the `sim` fixture
+CONFIRM_TIMEOUT = 0.2
 AGT = "A3EAAABtAEwQRzM0NzA2NQ"
 
 GET, GET_REPLY, SET, SET_REPLY, NOTIFY = 1, 2, 3, 4, 9
@@ -126,18 +130,30 @@ class Hub:
         # obj (or "obj:cfg") -> list of replies to use instead of the normal
         # answer; an exception is raised as "no reply" (a timeout).
         self.overrides: dict[str, list[Any]] = {}
+        # obj (or "obj:cfg"), one for each reply that gets lost on its way:
+        # the hub carries the request out and Home Assistant hears nothing.
+        self.lost_replies: list[str] = []
         # True: no reply at all, to anything.
         self.silent = False
-        # obj (or "obj:cfg") -> exception the socket raises when sending it.
-        self.send_errors: dict[str, BaseException] = {}
+        # obj (or "obj:cfg") -> the socket's error when sending it.
+        self.send_errors: dict[str, OSError] = {}
         # Send the NOTIFY that follows a switch command.
         self.push_after_set = True
         self.apis: list[SimulatedAPI] = []
+        self.sockets: list[FakeTransport] = []
         self.next_notify_id = 9000
 
     # --- the device list as a dict, for edits in tests ---------------------
     def device(self, me: str) -> dict:
         return next(d for d in self.devices if d["me"] == me)
+
+    def open_ports(self) -> list[int]:
+        """The UDP ports the integration has open."""
+        return [s.port for s in self.sockets if not s.closed]
+
+    def addressed(self) -> set[Any]:
+        """Where datagrams were sent to."""
+        return {addr for s in self.sockets for addr in s.addressed}
 
     def sent(self, obj: str, **match: Any) -> list[dict]:
         """Args of every request for `obj` whose args include `match`."""
@@ -174,6 +190,10 @@ class Hub:
                 return datagram(reply_type, body)
 
         body = {"id": request["id"], **self.answer(api, obj, args, pkg_type)}
+        for key in (f"{obj}:{args.get('cfg') or args.get('cmd') or ''}", obj):
+            if key in self.lost_replies:
+                self.lost_replies.remove(key)
+                return None
         return datagram(reply_type, body)
 
     def answer(self, api: "SimulatedAPI", obj: str, args: dict, pkg_type: int) -> dict:
@@ -228,13 +248,22 @@ class Hub:
 class FakeTransport:
     """Stands in for the UDP socket of one API."""
 
-    def __init__(self, hub: Hub, api: "SimulatedAPI") -> None:
+    def __init__(self, hub: Hub, api: "SimulatedAPI", port: int) -> None:
         self._hub = hub
         self._api = api
+        self.port = port
         self.closed = False
+        self.addressed: list[Any] = []
 
     def sendto(self, data: bytes, addr: Any = None) -> None:
-        reply = self._hub.handle(self._api, data)
+        """As asyncio does it: an error of the socket is not raised here, the
+        protocol's `error_received` is called with it before this returns."""
+        self.addressed.append(addr)
+        try:
+            reply = self._hub.handle(self._api, data)
+        except OSError as err:
+            self._api._protocol.error_received(err)
+            return
         if reply is not None:
             self._api.loop.call_soon(self._deliver, reply)
 
@@ -243,7 +272,7 @@ class FakeTransport:
             self._api._protocol.datagram_received(reply, (HOST, 12348))
 
     def get_extra_info(self, name: str, default: Any = None) -> Any:
-        return ("0.0.0.0", BOUND_PORT) if name == "sockname" else default
+        return ("0.0.0.0", self.port) if name == "sockname" else default
 
     def close(self) -> None:
         self.closed = True
@@ -260,12 +289,16 @@ class SimulatedAPI(LifeSmartAPI):
         self.hub.apis.append(self)
 
     async def async_start(self) -> None:
-        if self._transport is not None:
-            return
-        self._protocol = _LifeSmartDatagramProtocol(self)
-        self._transport = FakeTransport(self.hub, self)  # type: ignore[assignment]
-        if self.local_port == 0:
-            self.local_port = BOUND_PORT
+        async def endpoint(factory: Callable[[], Any], local_addr: tuple[str, int]) -> tuple[Any, Any]:
+            port = local_addr[1] or BOUND_PORT + len(self.hub.sockets)
+            if port in self.hub.open_ports():
+                raise OSError(errno.EADDRINUSE, "Address already in use")
+            transport = FakeTransport(self.hub, self, port)
+            self.hub.sockets.append(transport)
+            return transport, factory()
+
+        with patch.object(self.loop, "create_datagram_endpoint", endpoint):
+            await super().async_start()
 
 
 def api_class_for(hub: Hub) -> Callable[..., SimulatedAPI]:

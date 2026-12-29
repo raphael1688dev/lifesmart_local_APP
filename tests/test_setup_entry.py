@@ -29,9 +29,11 @@ from .fakes import (
     HUB_REGISTRY_ID,
     FakeAPI,
     device_info as _device_info,
+    finish_background as _finish_background,
     runtime as _runtime,
     make_env,
     setup as _setup,
+    unload as _unload,
 )
 
 # R25 (D21): the hub device is keyed on the hub ID the sub-devices report.
@@ -72,6 +74,7 @@ def test_sub_devices_hang_off_the_hub(env, platform, monkeypatch):
     module = importlib.import_module(f"lifesmart.{platform}")
     added: list = []
     asyncio.run(module.async_setup_entry(env.hass, env.entry, added.extend))
+    _finish_background(env)
     assert added, f"{platform} created no entities for the test devices"
     sub_devices = 0
     for entity in added:
@@ -93,7 +96,7 @@ def test_migrate_entry_returns_none(env):
 def test_unload_uses_the_raising_helper_and_cleans_up(env):
     _setup(env)
     api = env.apis[0]
-    assert asyncio.run(lifesmart.async_unload_entry(env.hass, env.entry)) is None
+    _unload(env)
     assert env.hass.config_entries.unloaded == PLATFORMS
     assert env.issues.unsub_calls == 1
     assert api.stopped

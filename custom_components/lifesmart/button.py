@@ -4,7 +4,6 @@ Currently exposes a single Reboot button per integration entry, mapped to
 `cfg:reboot` (LI §3.3.10). Hub-level, mounted on the synthetic hub device so
 it groups under the same UI card as the firmware/OS/model sensors.
 """
-import asyncio
 import logging
 from typing import Any, Callable, Dict, List, Optional, override
 
@@ -15,6 +14,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.event import async_call_later
 
 from .availability import HubAvailability
+from .commands import HubDidNotAnswer, async_command
 from .device_info import hub_key_slug
 from .entity import LifeSmartHubEntity
 from .models import LifeSmartConfigEntry
@@ -97,18 +97,18 @@ class LifeSmartHubRebootButton(LifeSmartHubEntity, ButtonEntity):
 
     @override
     async def async_press(self) -> None:
-        """Send cfg:reboot. Hub will ack then restart immediately."""
+        """Send cfg:reboot. Hub will ack then restart immediately.
+
+        Raises, without a reload, if the hub refuses or the command cannot be
+        sent.
+        """
         _LOGGER.info("Sending cfg:reboot to LifeSmart hub")
         try:
-            response = await self._api.reboot_hub()
-            if isinstance(response, dict) and response.get("code") == 0:
-                _LOGGER.info("Hub acknowledged reboot — connection will drop shortly")
-            else:
-                _LOGGER.warning("Unexpected response from cfg:reboot: %s", response)
-                return
-        except (asyncio.TimeoutError, OSError, KeyError, ValueError) as err:
-            # Hub may stop responding mid-flight; treat that as success-ish.
-            _LOGGER.info("cfg:reboot did not return cleanly (likely already restarting): %s", err)
+            await async_command(self._api.reboot_hub(), "cfg:reboot")
+            _LOGGER.info("Hub acknowledged reboot — connection will drop shortly")
+        except HubDidNotAnswer:
+            # It may restart before it answers.
+            _LOGGER.info("cfg:reboot got no reply; the hub is probably restarting")
         self._schedule_reload()
 
     @callback

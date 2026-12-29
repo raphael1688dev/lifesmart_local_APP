@@ -119,17 +119,29 @@ def test_setup_puts_typed_runtime_data_on_the_entry(env):
     assert env.hass.data == {}
 
 
-def test_unload_runs_every_unsub_and_stops_the_api(env):
-    """Unload no longer pops a dict: it must still release everything."""
+def test_unload_releases_everything_and_closes_the_socket_last(env):
+    """Setup hands all of it to `entry.async_on_unload`; Home Assistant runs
+    those last one first."""
     setup(env)
-    data = runtime(env)
-    called = []
-    data.unsubs.append(lambda: called.append("extra"))
+    api = env.apis[0]
+    assert env.entry.on_unload[0] == api.async_stop
     unload(env)
-    assert called == ["extra"]
     assert env.issues.unsub_calls == 1   # the 90 s notify timer
-    assert env.apis[0].report_listeners == []
+    assert api.report_listeners == []
+    assert api.stopped
+
+
+def test_a_setup_that_fails_late_releases_everything_too(env, monkeypatch):
+    """Whatever the reason. The socket used to stay open, and every later
+    start failed with "address already in use"."""
+    async def broken(entry, platforms):
+        raise RuntimeError("something unexpected")
+    monkeypatch.setattr(env.hass.config_entries, "async_forward_entry_setups", broken)
+    with pytest.raises(RuntimeError):
+        setup(env)
     assert env.apis[0].stopped
+    assert env.apis[0].report_listeners == []
+    assert env.issues.unsub_calls == 1
 
 
 @pytest.mark.parametrize("platform", PLATFORMS)

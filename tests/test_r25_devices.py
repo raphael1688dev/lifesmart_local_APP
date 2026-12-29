@@ -22,7 +22,9 @@ from lifesmart.light import async_setup_entry as light_setup
 from lifesmart.sensor import async_setup_entry as sensor_setup
 from lifesmart.switch import SUPPORTED_SWITCH_TYPES, async_setup_entry as switch_setup
 
-from .fakes import AGT, HUB_REGISTRY_ID, DEVICES, FakeAPI, device_info, runtime, make_env, setup
+from .fakes import (
+    AGT, HUB_REGISTRY_ID, DEVICES, FakeAPI, device_info, runtime, make_env, setup, unload,
+)
 
 MC_ND2 = {"me": "2720", "agt": AGT, "name": "Remote", "devtype": "SL_MC_ND2", "stat": 1,
           "data": {"L1": {"v": 0}, "L2": {"v": 1}, "B1": {"v": 0}, "B2": {"v": 0}, "V": {"v": 77}}}
@@ -100,7 +102,7 @@ def test_no_reload_without_a_real_change(env, message):
 def test_unload_cancels_a_pending_reload(env):
     setup(env)
     _notify(env, {"add": [{"me": "27aa"}]})
-    asyncio.run(lifesmart.async_unload_entry(env.hass, env.entry))
+    unload(env)
     env.timers.fire_all()
     assert env.hass.config_entries.reloads == []
     assert env.apis[0].report_listeners == []
@@ -217,6 +219,8 @@ def test_rejected_group_scene_keeps_state(env):
 # --- D15: coordinator fallback ---------------------------------------------------
 
 class _Coordinator:
+    last_update_success = True
+
     def __init__(self, data):
         self.data = data
 
@@ -297,10 +301,11 @@ def test_commands_that_act_on_every_delivery_are_never_resent(method, args):
 
 
 def test_each_attempt_uses_a_new_message_id():
-    api = LifeSmartAPI("h", "m", "t")
+    api = LifeSmartAPI("192.168.1.50", "m", "t")
     ids: list = []
 
     async def fake_start():
+        api._protocol = SimpleNamespace(send_error=None)
         api._transport = SimpleNamespace(sendto=lambda message, addr: ids.append(api.sequence - 1))
     api.async_start = fake_start
     with pytest.raises(asyncio.TimeoutError):

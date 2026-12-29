@@ -41,6 +41,12 @@ class HubAvailability:
     def available(self) -> bool:
         return self._available
 
+    @property
+    def missed(self) -> bool:
+        """At least one refresh went wrong since the last good one, so
+        events may have been lost."""
+        return self._failures > 0
+
     @callback
     def record_success(self) -> None:
         """The hub answered."""

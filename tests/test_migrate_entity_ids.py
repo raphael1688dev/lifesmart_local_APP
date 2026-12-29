@@ -61,13 +61,13 @@ def test_renames_hyphen_to_underscore() -> None:
     """Core case: switch.foo_a-b_c → switch.foo_a_b_c."""
     reg = FakeEntityRegistry()
     reg._entries.append(FakeEntityEntry(
-        entity_id="switch.sl_sw_nd2_azqaapwwaaeaaa8-gqz_w_a21d_l2",
+        entity_id="switch.sl_sw_nd2_tbhubbmxmadeup7-pqr_s_a21d_l2",
         config_entry_id="entry_A",
     ))
     renames = _run(reg, "entry_A")
     assert renames == [(
-        "switch.sl_sw_nd2_azqaapwwaaeaaa8-gqz_w_a21d_l2",
-        "switch.sl_sw_nd2_azqaapwwaaeaaa8_gqz_w_a21d_l2",
+        "switch.sl_sw_nd2_tbhubbmxmadeup7-pqr_s_a21d_l2",
+        "switch.sl_sw_nd2_tbhubbmxmadeup7_pqr_s_a21d_l2",
     )]
 
 
@@ -150,13 +150,13 @@ def test_uppercase_is_lowercased_not_replaced() -> None:
 
 
 def test_mixed_case_and_hyphen_survives_intact() -> None:
-    """R17 regression: the exact id shape that got mangled to `tv_z_w_8_qz_7_01`."""
+    """R17 regression: the exact id shape that got mangled to `tv_b_x_7_qr_7_01`."""
     reg = FakeEntityRegistry()
     reg._entries.append(FakeEntityEntry(
-        entity_id="remote.tv_AzQAAPWwAAEAAA8-Gqz_7D01",
+        entity_id="remote.tv_TbHUBBMxMADEUP7-Pqr_7D01",
         config_entry_id="entry_A",
     ))
     assert _run(reg, "entry_A") == [(
-        "remote.tv_AzQAAPWwAAEAAA8-Gqz_7D01",
-        "remote.tv_azqaapwwaaeaaa8_gqz_7d01",
+        "remote.tv_TbHUBBMxMADEUP7-Pqr_7D01",
+        "remote.tv_tbhubbmxmadeup7_pqr_7d01",
     )]

@@ -185,7 +185,14 @@ class LifeSmartDeviceEntity(LifeSmartEntity):
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        """A new `eps` snapshot: the fallback for a lost push."""
+        """A new `eps` snapshot: the fallback for a lost push.
+
+        Home Assistant also calls this once when a poll fails, with the
+        snapshot from before. Whatever was pushed since is newer, so there is
+        nothing to take from it then.
+        """
+        if self._coordinator is None or not self._coordinator.last_update_success:
+            return
         device = self._device_from_coordinator()
         if device is None:
             return

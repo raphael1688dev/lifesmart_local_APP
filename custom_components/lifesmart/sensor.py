@@ -28,8 +28,6 @@ _LOGGER = logging.getLogger(__name__)
 # (HA quality scale `parallel-updates`).
 PARALLEL_UPDATES = 0
 
-UPDATE_INTERVAL_SECONDS = 900
-
 async def async_setup_entry(
     hass: HomeAssistant,
     config_entry: LifeSmartConfigEntry,
@@ -352,7 +350,8 @@ class LifeSmartSignalSensor(LifeSmartBaseSensor):
 
     lDbm is reported at the device level (not under `data[idx]`), already in dBm,
     available for both battery-powered and mains-powered devices. No state listener
-    is registered (idx=None) — polling-only via periodic `ep` GET.
+    is registered (idx=None): the value is read once when the entity is added and
+    then taken from the coordinator's 15 min `eps` snapshot.
 
     R36 (quality scale `entity-disabled-by-default`): disabled by default. It
     changes every 15 minutes on every device and few people look at it; who

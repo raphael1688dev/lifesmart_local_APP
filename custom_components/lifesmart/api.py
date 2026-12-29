@@ -1,12 +1,14 @@
 """LifeSmart API implementation."""
 import asyncio
+import ipaddress
 import json
+import socket
 import time
 import hashlib
 import struct
 import logging
 from collections.abc import Callable
-from typing import Any, Dict, Optional, Tuple, override
+from typing import Any, Dict, List, Optional, Tuple, override
 from .const import API_PORT, REMARK, CMD_GET, CMD_GET_REPLY, CMD_NOTIFY, CMD_SET
 
 _LOGGER = logging.getLogger(__name__)
@@ -68,6 +70,8 @@ class LifeSmartAPI:
         self.local_port = local_port
         self._transport: Optional[asyncio.DatagramTransport] = None
         self._protocol: Optional["_LifeSmartDatagramProtocol"] = None
+        self._stopped = False
+        self._address: Optional[str] = None  # see async_hub_address
         self._pending: Dict[int, asyncio.Future] = {}
         self._report_listeners: set[Callable[[Dict[str, Any]], None]] = set()
         self._state_listeners: Dict[Tuple[str, str], set[Callable[[Any], None]]] = {}
@@ -140,7 +144,28 @@ class LifeSmartAPI:
 
         return header + body_json
 
+    async def async_hub_address(self, timeout: Optional[float] = None) -> str:
+        """The hub's IP address, looked up if it was set up with a host name.
+
+        `sendto` takes a host name too, but looks it up itself, in the event
+        loop: all of Home Assistant stands still until the name server
+        answers or gives up. The loop's own resolver works in a thread. The
+        address is kept until the hub misses a reply (`_send_once`), so a hub
+        that moved is found again.
+        """
+        if self._address is None:
+            try:
+                self._address = str(ipaddress.ip_address(self.host))
+            except ValueError:
+                async with asyncio.timeout(timeout or self.timeout):
+                    found = await asyncio.get_running_loop().getaddrinfo(
+                        self.host, API_PORT, family=socket.AF_INET, type=socket.SOCK_DGRAM
+                    )
+                self._address = str(found[0][4][0])
+        return self._address
+
     async def async_start(self) -> None:
+        self._stopped = False
         if self._transport is not None:
             return
         loop = asyncio.get_running_loop()
@@ -157,6 +182,10 @@ class LifeSmartAPI:
                 self.local_port = int(sockname[1])
 
     async def async_stop(self) -> None:
+        """Close the socket. Requests still waiting for a reply are cancelled,
+        and so is one made afterwards: it must not open the socket again, the
+        next setup would find the port taken."""
+        self._stopped = True
         if self._transport is None:
             return
         transport = self._transport
@@ -236,8 +265,14 @@ class LifeSmartAPI:
     async def _send_once(
         self, obj: str, args: Dict[str, Any], pkg_type: int, timeout: Optional[float]
     ) -> Dict[str, Any]:
+        wait = timeout or self.timeout
+        # Before anything else, because it can take a while: `async_stop` may
+        # be called meanwhile.
+        address = await self.async_hub_address(wait)
+        if self._stopped:
+            raise asyncio.CancelledError("The connection to the hub was closed")
         await self.async_start()
-        if self._transport is None:
+        if self._transport is None or self._protocol is None:
             raise RuntimeError("UDP transport not started")
 
         msg_id = self.sequence
@@ -248,9 +283,15 @@ class LifeSmartAPI:
         fut = loop.create_future()
         self._pending[msg_id] = fut
         try:
-            self._transport.sendto(message, (self.host, API_PORT))
-            response: Dict[str, Any] = await asyncio.wait_for(fut, timeout=timeout or self.timeout)
+            self._protocol.send_error = None
+            self._transport.sendto(message, (address, API_PORT))
+            if (error := self._protocol.send_error) is not None:
+                raise error
+            response: Dict[str, Any] = await asyncio.wait_for(fut, timeout=wait)
             return response
+        except TimeoutError:
+            self._address = None
+            raise
         finally:
             self._pending.pop(msg_id, None)
 
@@ -260,25 +301,37 @@ class LifeSmartAPI:
         # args = {"me": "2d02"}
         return await self.send_command("eps", args, 1)
 
-    async def get_remote_list(self) -> list:
-        """Retrieve IR remote list for devices."""
+    async def get_remote_list(self) -> Optional[List[Dict[str, Any]]]:
+        """The IR remotes the hub has, as `{"remote": …, "keys": …}` each.
+
+        None: the hub refused the list, which says nothing about what is on
+        it. `keys` is None for a remote whose keys got no answer; a remote
+        whose keys the hub refuses is left out. No answer to the list itself
+        raises, as any request does.
+        """
         args = {
             "cmd": "getlist"
         }
         # A read, despite pkg_type SET — safe to resend (D18).
         response = await self.send_command("spotremote", args, CMD_SET, retries=1)
-        
-        if response and response.get("code") == 0 and "msg" in response:
-            remote_list = response["msg"]
-            all_keys = []
+        if response.get("code") != 0:
+            _LOGGER.debug("The hub refused its list of IR remotes: %s", response)
+            return None
 
-            for remote in remote_list:
-                if "id" in remote:
-                    keys = await self.get_remote_keys(remote["id"])
-                    if keys and keys.get("code") == 0 and "msg" in keys:
-                        all_keys.append({"remote": remote, "keys": keys["msg"]})
-            return all_keys
-        return []
+        remote_list = response.get("msg")
+        out: List[Dict[str, Any]] = []
+        for remote in remote_list if isinstance(remote_list, list) else []:
+            if not isinstance(remote, dict) or not isinstance(remote.get("id"), str):
+                continue
+            try:
+                keys = await self.get_remote_keys(remote["id"])
+            except OSError as err:  # no answer (TimeoutError), or not sent
+                _LOGGER.debug("Could not read the keys of remote %s: %r", remote["id"], err)
+                out.append({"remote": remote, "keys": None})
+                continue
+            if keys.get("code") == 0 and "msg" in keys:
+                out.append({"remote": remote, "keys": keys["msg"]})
+        return out
 
     async def configure_event_service(self, host: str, port: int) -> Dict[str, Any]:
         # Idempotent: re-subscribing the same host/port is harmless (D18).
@@ -371,6 +424,9 @@ class LifeSmartAPI:
             message = json.loads(body.decode("utf-8"))
         except (struct.error, UnicodeDecodeError, json.JSONDecodeError) as err:
             _LOGGER.debug("Failed to parse UDP datagram: %s", err)
+            return
+        if not isinstance(message, dict):
+            _LOGGER.debug("Ignoring a UDP datagram that is not a message: %s", message)
             return
 
         # R28: a NOTIFY carries its own `id`, the event id (LI §4.1). Matching
@@ -472,7 +528,18 @@ def _extract_membership_changes(message: Dict[str, Any]) -> Tuple[set[str], set[
 class _LifeSmartDatagramProtocol(asyncio.DatagramProtocol):
     def __init__(self, api: LifeSmartAPI) -> None:
         self._api = api
+        self.send_error: Optional[Exception] = None
 
     @override
     def datagram_received(self, data: bytes, addr: Tuple[str | Any, int]) -> None:
         self._api._handle_datagram(data)
+
+    @override
+    def error_received(self, exc: Exception) -> None:
+        """A datagram could not be sent (no route, no permission, …).
+
+        asyncio does not raise from `sendto`: it calls this, before `sendto`
+        returns. `_send_once` looks here, so that such a request fails at
+        once and with its reason instead of waiting for a reply.
+        """
+        self.send_error = exc
